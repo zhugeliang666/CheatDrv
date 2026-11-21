@@ -918,13 +918,13 @@ __declspec(noinline) ULONG ApiMonitor::CheckSensitiveApiHooks(VOID)
                 ResolveAceModuleInfo(fnVa, aceMod, &aceBase, &aceRva);
                 alarms++;
                 DBG("[!] [HOOK ALARM-API] Slot %u VA out of bounds or in %ws! VA=0x%p (+0x%llX)",
-                    i, aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)fnVa, aceRva);
+                    i, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)fnVa, aceRva);
                 if (!(s_ReportedEatMask & (1U << i)))
                 {
                     s_ReportedEatMask |= (1U << i);
                     ExceptionReporter::ReportFormat("ApiMonitor::EatPointerHook", STATUS_SECURITY_CHECKS_FAILED,
                         "API Hook: Slot %u VA out of bounds or in %ws! VA=0x%p (Base=0x%p +0x%llX)",
-                        i, aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)fnVa, (PVOID)aceBase, aceRva);
+                        i, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)fnVa, (PVOID)aceBase, aceRva);
                 }
             }
 
@@ -938,13 +938,13 @@ __declspec(noinline) ULONG ApiMonitor::CheckSensitiveApiHooks(VOID)
                 ResolveAceModuleInfo(target, aceMod, &aceBase, &aceRva);
                 alarms++;
                 DBG("[!] [HOOK ALARM-API] Inline Hook on Slot %u (0x%p) -> %ws Target=0x%p (+0x%llX)",
-                    i, (PVOID)fnVa, aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)target, aceRva);
+                    i, (PVOID)fnVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)target, aceRva);
                 if (!(s_ReportedInlineMask & (1U << i)))
                 {
                     s_ReportedInlineMask |= (1U << i);
                     ExceptionReporter::ReportFormat("ApiMonitor::ApiInlineHook", STATUS_SECURITY_CHECKS_FAILED,
                         "API Inline Hook: Slot %u (0x%p) hooked -> %ws Target=0x%p (Base=0x%p +0x%llX)",
-                        i, (PVOID)fnVa, aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)target, (PVOID)aceBase, aceRva);
+                        i, (PVOID)fnVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)target, (PVOID)aceBase, aceRva);
                 }
             }
 
@@ -1040,13 +1040,13 @@ __declspec(noinline) ULONG ApiMonitor::CheckSsdtZwHooks(VOID)
                 ResolveAceModuleInfo(hookTarget, aceMod, &aceBase, &aceRva);
                 alarms++;
                 DBG("[!] [HOOK ALARM-SSDT] SSDT Nt* Hook on Zw Slot %u (Syscall=%u, NtVA=0x%p) -> %ws Target=0x%p (+0x%llX)",
-                    apiIdx, syscallIdx, (PVOID)ntVa, aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)hookTarget, aceRva);
+                    apiIdx, syscallIdx, (PVOID)ntVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)hookTarget, aceRva);
                 if (!(s_ReportedSsdtMask & (1U << k)))
                 {
                     s_ReportedSsdtMask |= (1U << k);
                     ExceptionReporter::ReportFormat("ApiMonitor::SsdtNtHook", STATUS_SECURITY_CHECKS_FAILED,
                         "SSDT Hook: Zw Slot %u (Syscall=%u, NtVA=0x%p) -> %ws Target=0x%p (Base=0x%p +0x%llX)",
-                        apiIdx, syscallIdx, (PVOID)ntVa, aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)hookTarget, (PVOID)aceBase, aceRva);
+                        apiIdx, syscallIdx, (PVOID)ntVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)hookTarget, (PVOID)aceBase, aceRva);
                 }
             }
         }
@@ -1166,14 +1166,14 @@ __declspec(noinline) ULONG ApiMonitor::CheckHalAndSwapContextHooks(VOID)
                 alarms++;
                 DBG("[!] [HOOK ALARM-HAL] %s[%u] pointer modified! Cur=0x%p (Init=0x%p) -> %ws (+0x%llX)",
                     tblName, s_HalSlots[i].SlotIndex, (PVOID)curVa, (PVOID)s_HalSlots[i].InitialVa,
-                    aceMod[0] ? aceMod : L"Foreign/ACE", aceRva);
+                    aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), aceRva);
                 if (!(s_ReportedHalPtrMask & (1ULL << i)))
                 {
                     s_ReportedHalPtrMask |= (1ULL << i);
                     ExceptionReporter::ReportFormat("ApiMonitor::HalTablePtrHook", STATUS_SECURITY_CHECKS_FAILED,
                         "%s[%u] Hooked: Cur=0x%p (Init=0x%p) -> %ws (Base=0x%p +0x%llX)",
                         tblName, s_HalSlots[i].SlotIndex, (PVOID)curVa, (PVOID)s_HalSlots[i].InitialVa,
-                        aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)aceBase, aceRva);
+                        aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)aceBase, aceRva);
                 }
                 continue;
             }
@@ -1196,14 +1196,14 @@ __declspec(noinline) ULONG ApiMonitor::CheckHalAndSwapContextHooks(VOID)
                 ResolveAceModuleInfo(reportTarget, aceMod, &aceBase, &aceRva);
                 alarms++;
                 DBG("[!] [HOOK ALARM-HAL] %s[%u] (0x%p) Inline/Byte Hook -> %ws Target=0x%p (+0x%llX) Hash=0x%08X",
-                    tblName, s_HalSlots[i].SlotIndex, (PVOID)curVa, aceMod[0] ? aceMod : L"Foreign/ACE",
+                    tblName, s_HalSlots[i].SlotIndex, (PVOID)curVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"),
                     (PVOID)reportTarget, aceRva, curHash);
                 if (!(s_ReportedHalInlineMask & (1ULL << i)))
                 {
                     s_ReportedHalInlineMask |= (1ULL << i);
                     ExceptionReporter::ReportFormat("ApiMonitor::HalSlotInlineHook", STATUS_SECURITY_CHECKS_FAILED,
                         "%s[%u] (0x%p) Inline/Byte Hook -> %ws Target=0x%p (Base=0x%p +0x%llX)",
-                        tblName, s_HalSlots[i].SlotIndex, (PVOID)curVa, aceMod[0] ? aceMod : L"Foreign/ACE",
+                        tblName, s_HalSlots[i].SlotIndex, (PVOID)curVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"),
                         (PVOID)aceBase, aceRva);
                 }
             }
@@ -1227,14 +1227,14 @@ __declspec(noinline) ULONG ApiMonitor::CheckHalAndSwapContextHooks(VOID)
                 ResolveAceModuleInfo(curFn, aceMod, &aceBase, &aceRva);
                 alarms++;
                 DBG("[!] [HOOK ALARM-HALSEC] Secondary DataPtr @ 0x%p (ParentSlot=%u) -> %ws Target=0x%p (+0x%llX)",
-                    (PVOID)pSecSlot, s_HalSecSlots[s].ParentSlotIdx, aceMod[0] ? aceMod : L"Foreign/ACE",
+                    (PVOID)pSecSlot, s_HalSecSlots[s].ParentSlotIdx, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"),
                     (PVOID)curFn, aceRva);
                 if (!(s_ReportedHalSecMask & (1U << s)))
                 {
                     s_ReportedHalSecMask |= (1U << s);
                     ExceptionReporter::ReportFormat("ApiMonitor::HalSecondaryPtrHook", STATUS_SECURITY_CHECKS_FAILED,
                         "HAL Secondary DataPtr @ 0x%p (Parent=%u) Hooked -> %ws Target=0x%p (Base=0x%p +0x%llX)",
-                        (PVOID)pSecSlot, s_HalSecSlots[s].ParentSlotIdx, aceMod[0] ? aceMod : L"Foreign/ACE",
+                        (PVOID)pSecSlot, s_HalSecSlots[s].ParentSlotIdx, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"),
                         (PVOID)aceBase, aceRva);
                 }
             }
@@ -1264,13 +1264,13 @@ __declspec(noinline) ULONG ApiMonitor::CheckPageFaultAndCswitchState(VOID)
                 ResolveAceModuleInfo(curIdt0E, aceMod, &aceBase, &aceRva);
                 alarms++;
                 DBG("[!] [HOOK ALARM-IDT0E] IDT[0x0E] (#PF) redirected! Cur=0x%p (Init=0x%p) -> %ws (+0x%llX)",
-                    (PVOID)curIdt0E, (PVOID)s_InitialIdt0EHandler, aceMod[0] ? aceMod : L"Foreign/ACE", aceRva);
+                    (PVOID)curIdt0E, (PVOID)s_InitialIdt0EHandler, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), aceRva);
                 if (!s_ReportedIdt0E)
                 {
                     s_ReportedIdt0E = TRUE;
                     ExceptionReporter::ReportFormat("ApiMonitor::IdtPageFaultHook", STATUS_SECURITY_CHECKS_FAILED,
                         "IDT[0x0E] (#PF) Hooked: Cur=0x%p (Init=0x%p) -> %ws (Base=0x%p +0x%llX)",
-                        (PVOID)curIdt0E, (PVOID)s_InitialIdt0EHandler, aceMod[0] ? aceMod : L"Foreign/ACE",
+                        (PVOID)curIdt0E, (PVOID)s_InitialIdt0EHandler, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"),
                         (PVOID)aceBase, aceRva);
                 }
             }
@@ -1317,13 +1317,13 @@ __declspec(noinline) ULONG ApiMonitor::CheckPageFaultAndCswitchState(VOID)
                 ResolveAceModuleInfo(hookTarget, aceMod, &aceBase, &aceRva);
                 alarms++;
                 DBG("[!] [HOOK ALARM-PFCHAIN] #PF Chain Target[%u] (0x%p) Hooked -> %ws Target=0x%p (+0x%llX)",
-                    i, (PVOID)fnVa, aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)hookTarget, aceRva);
+                    i, (PVOID)fnVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)hookTarget, aceRva);
                 if (!(s_ReportedPfChainMask & (1U << i)))
                 {
                     s_ReportedPfChainMask |= (1U << i);
                     ExceptionReporter::ReportFormat("ApiMonitor::PageFaultChainHook", STATUS_SECURITY_CHECKS_FAILED,
                         "#PF Chain[%u] (0x%p, KiPageFault/MmAccessFault) Hooked -> %ws Target=0x%p (Base=0x%p +0x%llX)",
-                        i, (PVOID)fnVa, aceMod[0] ? aceMod : L"Foreign/ACE", (PVOID)hookTarget, (PVOID)aceBase, aceRva);
+                        i, (PVOID)fnVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"), (PVOID)hookTarget, (PVOID)aceBase, aceRva);
                 }
             }
         }
@@ -1423,9 +1423,9 @@ __declspec(noinline) static VOID QueryHardwareVtSnapshot(
                 ULONG cch = 0;
                 while (cch < 31 && g_AceModules[i].Name[cch] != L'\0')
                     cch++;
-                if (MatchWideSubstrCaseless(g_AceModules[i].Name, cch, L"ADVT") ||
-                    MatchWideSubstrCaseless(g_AceModules[i].Name, cch, L"ACE_VT") ||
-                    MatchWideSubstrCaseless(g_AceModules[i].Name, cch, L"ACE-VT"))
+                if (MatchWideSubstrCaseless(g_AceModules[i].Name, cch, MK_OBF_WSTR(L"ADVT")) ||
+                    MatchWideSubstrCaseless(g_AceModules[i].Name, cch, MK_OBF_WSTR(L"ACE_VT")) ||
+                    MatchWideSubstrCaseless(g_AceModules[i].Name, cch, MK_OBF_WSTR(L"ACE-VT")))
                 {
                     mask |= 0x10U; /* ACE VT 驱动模块在列 */
                     *pOutAceVtBase = g_AceModules[i].Base;
@@ -1900,11 +1900,11 @@ __declspec(noinline) static ULONG ScanDwmUserProcessHooks(VOID)
                                 }
 
                                 /* 检测注入到 dwm.exe 的可疑反作弊或截屏 Hook 模块 */
-                                if (MatchWideSubstrCaseless(modNameW, cch, L"ace") ||
-                                    MatchWideSubstrCaseless(modNameW, cch, L"sguard") ||
-                                    MatchWideSubstrCaseless(modNameW, cch, L"tensafe") ||
-                                    MatchWideSubstrCaseless(modNameW, cch, L"gameoverlay") ||
-                                    MatchWideSubstrCaseless(modNameW, cch, L"dxhook"))
+                                if (MatchWideSubstrCaseless(modNameW, cch, MK_OBF_WSTR(L"ace")) ||
+                                    MatchWideSubstrCaseless(modNameW, cch, MK_OBF_WSTR(L"sguard")) ||
+                                    MatchWideSubstrCaseless(modNameW, cch, MK_OBF_WSTR(L"tensafe")) ||
+                                    MatchWideSubstrCaseless(modNameW, cch, MK_OBF_WSTR(L"gameoverlay")) ||
+                                    MatchWideSubstrCaseless(modNameW, cch, MK_OBF_WSTR(L"dxhook")))
                                 {
                                     ULONG injHash = Utils::HashStringW(modNameW, cch, TRUE);
                                     BOOLEAN bSeen = FALSE;
@@ -2317,7 +2317,7 @@ __declspec(noinline) ULONG ApiMonitor::CheckDwmAndGraphicsHooks(VOID)
                         s_ReportedDxgkExpMask |= (1U << i);
                         ExceptionReporter::ReportFormat("ApiMonitor::DxgkExportHook", STATUS_SECURITY_CHECKS_FAILED,
                             "dxgkrnl!%s (Hash=0x%08X, 0x%p) Hooked -> %ws Target=0x%p (Base=0x%p +0x%llX)",
-                            s_DxgkNames[i], s_DxgkExports[i].Hash, (PVOID)fnVa, aceMod[0] ? aceMod : L"Foreign/ACE",
+                            s_DxgkNames[i], s_DxgkExports[i].Hash, (PVOID)fnVa, aceMod[0] ? aceMod : (const WCHAR *)MK_OBF_WSTR(L"Foreign/ACE"),
                             (PVOID)reportTarget, (PVOID)aceBase, aceRva);
                     }
                 }

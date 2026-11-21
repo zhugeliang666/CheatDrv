@@ -104,24 +104,24 @@
     <DebugShellcodeHeader>$(ProjectDir)Stealth\DebugShellcodeImage.h</DebugShellcodeHeader>
   </PropertyGroup>
   <PropertyGroup>
-    <TargetName>mswsk</TargetName>
+    <TargetName>i225v</TargetName>
     <OutDir>$(ProjectDir)bin\</OutDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
-    <TargetName>mswsk</TargetName>
+    <TargetName>i225v</TargetName>
     <OutDir>$(ProjectDir)bin\</OutDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
     <EnableInf2cat>false</EnableInf2cat>
-    <TargetName>mswsk</TargetName>
+    <TargetName>i225v</TargetName>
     <OutDir>$(ProjectDir)bin\</OutDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseLLVM|x64'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
     <EnableInf2cat>false</EnableInf2cat>
-    <TargetName>mswsk_llvm</TargetName>
+    <TargetName>i225v_llvm</TargetName>
     <OutDir>$(ProjectDir)bin\</OutDir>
     <CLToolExe>clang-cl.exe</CLToolExe>
     <CLToolPath>E:\Project\llvm-msvc-ex\install-release-64\bin</CLToolPath>
@@ -132,17 +132,17 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
     <EnableInf2cat>false</EnableInf2cat>
-    <TargetName>mswsk</TargetName>
+    <TargetName>i225v</TargetName>
     <OutDir>$(ProjectDir)bin\SingleMode\</OutDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
-    <TargetName>mswsk</TargetName>
+    <TargetName>i225v</TargetName>
     <OutDir>$(ProjectDir)bin\</OutDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
-    <TargetName>mswsk</TargetName>
+    <TargetName>i225v</TargetName>
     <OutDir>$(ProjectDir)bin\</OutDir>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -173,12 +173,13 @@
     </DriverSign>
     <Link>
       <GenerateMapFile>true</GenerateMapFile>
+      <GenerateDebugInformation>false</GenerateDebugInformation>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
       <AdditionalDependencies>$(ProjectDir)VMProtectDDK64.lib;ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <DataExecutionPrevention>true</DataExecutionPrevention>
       <FixedBaseAddress>false</FixedBaseAddress>
-      <AdditionalOptions>%(AdditionalOptions) /EXPORT:DriverEntry /IGNORE:4216</AdditionalOptions>
+      <AdditionalOptions>%(AdditionalOptions) /IGNORE:4216</AdditionalOptions>
     </Link>
     <ClCompile>
       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)SingleMode;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
@@ -195,12 +196,13 @@
     </DriverSign>
     <Link>
       <GenerateMapFile>true</GenerateMapFile>
+      <GenerateDebugInformation>false</GenerateDebugInformation>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
       <AdditionalDependencies>$(ProjectDir)VMProtectDDK64.lib;ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <DataExecutionPrevention>true</DataExecutionPrevention>
       <FixedBaseAddress>false</FixedBaseAddress>
-      <AdditionalOptions>%(AdditionalOptions) /EXPORT:DriverEntry /IGNORE:4216</AdditionalOptions>
+      <AdditionalOptions>%(AdditionalOptions) /IGNORE:4216</AdditionalOptions>
     </Link>
     <ClCompile>
       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)SingleMode;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
@@ -218,12 +220,13 @@
     </DriverSign>
     <Link>
       <GenerateMapFile>true</GenerateMapFile>
+      <GenerateDebugInformation>false</GenerateDebugInformation>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
       <AdditionalDependencies>$(ProjectDir)VMProtectDDK64.lib;ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <DataExecutionPrevention>true</DataExecutionPrevention>
       <FixedBaseAddress>false</FixedBaseAddress>
-      <AdditionalOptions>%(AdditionalOptions) /EXPORT:DriverEntry /IGNORE:4216</AdditionalOptions>
+      <AdditionalOptions>%(AdditionalOptions) /IGNORE:4216</AdditionalOptions>
     </Link>
     <ClCompile>
       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)SingleMode;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
@@ -361,8 +364,6 @@
   <Target Name="AutoSignDriver" AfterTargets="Build">
     <Message Text="[+] Auto Signing Driver: $(TargetPath)" Importance="high" />
     <Exec Command="E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f &quot;$(TargetPath)&quot; /ac" />
-    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(OutDir)i225v.sys" OverwriteReadOnlyFiles="true" />
-    <Exec Command="E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f &quot;$(OutDir)i225v.sys&quot; /ac" />
     <Exec Condition="Exists('$(ProjectDir)bin\Machenike\$(TargetFileName)')" Command="E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f &quot;$(ProjectDir)bin\Machenike\$(TargetFileName)&quot; /ac" />
   </Target>
 </Project>

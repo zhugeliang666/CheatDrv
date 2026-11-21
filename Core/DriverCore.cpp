@@ -128,7 +128,8 @@ FORCEINLINE BOOLEAN IsAceModuleName(PCWSTR pName, ULONG cchName, ULONG u32Hash)
         return TRUE;
     }
     // 2. 本地模拟/测试驱动
-    if (ContainsSubstrCaseless(pName, cchName, L"mockace") || ContainsSubstrCaseless(pName, cchName, L"mock_ace"))
+    if (ContainsSubstrCaseless(pName, cchName, MK_OBF_WSTR(L"mockace")) ||
+        ContainsSubstrCaseless(pName, cchName, MK_OBF_WSTR(L"mock_ace")))
     {
         return TRUE;
     }
@@ -147,11 +148,20 @@ FORCEINLINE BOOLEAN IsAceModuleName(PCWSTR pName, ULONG cchName, ULONG u32Hash)
         }
     }
     // 匹配包含 "_ace_" 或 "-ace-" 的子驱动
-    if (ContainsSubstrCaseless(pName, cchName, L"_ace_") || ContainsSubstrCaseless(pName, cchName, L"-ace-"))
+    if (ContainsSubstrCaseless(pName, cchName, MK_OBF_WSTR(L"_ace_")) ||
+        ContainsSubstrCaseless(pName, cchName, MK_OBF_WSTR(L"-ace-")))
     {
         return TRUE;
     }
     return FALSE;
+}
+
+static FORCEINLINE VOID BuildKernelAuthKey(_Out_writes_bytes_(16) UCHAR outKey[16])
+{
+    volatile ULONG64 maskA = 0x55AA55AA55AA55AAULL;
+    volatile ULONG64 maskB = 0xAA55AA55AA55AA55ULL;
+    *(PULONG64)&outKey[0] = 0x27EE39CF3BD830E1ULL ^ maskA;
+    *(PULONG64)&outKey[8] = 0xD330E13DDE20EB23ULL ^ maskB;
 }
 
 NO_OBFUS VOID DriverCore::ScanBypassModules(IN PKLDR_DATA_TABLE_ENTRY DriverSection)
@@ -315,13 +325,8 @@ static NTSTATUS StartTransportByIo(MACHENIKE_KERNEL_INTERFACE *UserVar, const DR
     }
 
     // 方案 1: 基于 SessionToken 动态派生通信加密密钥 (去分支化抗 Patch 绑定，全模式通用)
-    volatile ULONG64 maskA = 0x55AA55AA55AA55AAULL;
-    volatile ULONG64 maskB = 0xAA55AA55AA55AA55ULL;
     UCHAR dynAuthKey[16];
-    *(PULONG64)&dynAuthKey[0] = 0x72446C656E72654BULL ^ maskA;
-    *(PULONG64)&dynAuthKey[8] = 0x79654B6874754176ULL ^ maskB;
-    *(PULONG64)&dynAuthKey[0] ^= maskA;
-    *(PULONG64)&dynAuthKey[8] ^= maskB;
+    BuildKernelAuthKey(dynAuthKey);
 
     ULONG64 dynamicKey = 0;
     BOOLEAN fHasSessionToken = FALSE;
@@ -1687,14 +1692,8 @@ static NTSTATUS WskIoDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             pRsp->Status = status;
             pRsp->BoundPort = pCfg->Port ? pCfg->Port : MK_WSK_DEFAULT_PORT;
             pRsp->TransportMode = (USHORT)pCfg->TransportMode;
-            // 运行时栈混淆动态构建防伪私钥，彻底抹除 .rdata/.text 中的静态字符串常量 "KernelDrvAuthKey"
-            volatile ULONG64 maskA = 0x55AA55AA55AA55AAULL;
-            volatile ULONG64 maskB = 0xAA55AA55AA55AA55ULL;
             UCHAR dynAuthKey[16];
-            *(PULONG64)&dynAuthKey[0] = 0x72446C656E72654BULL ^ maskA;
-            *(PULONG64)&dynAuthKey[8] = 0x79654B6874754176ULL ^ maskB;
-            *(PULONG64)&dynAuthKey[0] ^= maskA;
-            *(PULONG64)&dynAuthKey[8] ^= maskB;
+            BuildKernelAuthKey(dynAuthKey);
 
             if (inBufLen >= sizeof(DRV_BOOT_CONFIG))
             {
@@ -1846,7 +1845,8 @@ static __inline BOOLEAN InitHeadlessCanary(MACHENIKE_KERNEL_INTERFACE *UserVar, 
         RtlZeroMemory(pCanary, PAGE_SIZE);
         static const GUID canaryGuid = {DRV_CANARY_GUID_D1, DRV_CANARY_GUID_D2, DRV_CANARY_GUID_D3, DRV_CANARY_GUID_D4};
         pCanary->Signature = canaryGuid;
-        pCanary->Magic = DRV_WSK_CANARY_MAGIC;
+        volatile ULONG64 canaryMask = 0xA3C5917E2B4D6F18ULL;
+        pCanary->Magic = (DRV_WSK_CANARY_MAGIC ^ 0xA3C5917E2B4D6F18ULL) ^ canaryMask;
         pCanary->KernelImageVA = KernelBase;
         pCanary->ImageSize = ImageSize;
         pCanary->ProtocolVersion = 0x01000001;
@@ -2564,13 +2564,8 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
                 DrvSecurity::SetAuthStateInvariant(dynamicKey);
                 DBG("[+] DriverEntry_ManualMap: NoAuth mode - Enforced default SessionCryptKey=0x%016llX", dynamicKey);
 #else
-                volatile ULONG64 maskA = 0x55AA55AA55AA55AAULL;
-                volatile ULONG64 maskB = 0xAA55AA55AA55AA55ULL;
                 UCHAR dynAuthKey[16];
-                *(PULONG64)&dynAuthKey[0] = 0x72446C656E72654BULL ^ maskA;
-                *(PULONG64)&dynAuthKey[8] = 0x79654B6874754176ULL ^ maskB;
-                *(PULONG64)&dynAuthKey[0] ^= maskA;
-                *(PULONG64)&dynAuthKey[8] ^= maskB;
+                BuildKernelAuthKey(dynAuthKey);
 
                 ULONG64 dynamicKey = 0;
                 BOOLEAN fHasSessionToken = FALSE;

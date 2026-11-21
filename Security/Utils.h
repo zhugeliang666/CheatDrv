@@ -29,6 +29,40 @@ static __forceinline UINT64 ROTL64(UINT64 x, int b) { return (x << b) | (x >> (6
 
 #ifdef __cplusplus
 // ============================================================
+// 编译期宽字符串混淆宏（消除 OLLVM 未加密 L"..." 落盘明文）
+// ============================================================
+template <SIZE_T... Is> struct MkIdxSeq {};
+template <SIZE_T N, SIZE_T... Is> struct MakeMkIdxSeq : MakeMkIdxSeq<N - 1, N - 1, Is...> {};
+template <SIZE_T... Is> struct MakeMkIdxSeq<0, Is...> { typedef MkIdxSeq<Is...> Type; };
+
+template <SIZE_T N, USHORT Key>
+struct ObfWStrData {
+    USHORT buf[N];
+    template <SIZE_T... Is>
+    constexpr ObfWStrData(const WCHAR (&s)[N], MkIdxSeq<Is...>)
+        : buf{ static_cast<USHORT>(static_cast<USHORT>(s[Is]) ^ static_cast<USHORT>(Key + Is * 0x1337U))... } {}
+};
+
+template <SIZE_T N, USHORT Key>
+struct ObfWStrStack {
+    WCHAR plain[N];
+    FORCEINLINE ObfWStrStack(const ObfWStrData<N, Key> &enc) {
+        volatile USHORT vkey = Key;
+        for (SIZE_T i = 0; i < N; i++) {
+            plain[i] = static_cast<WCHAR>(enc.buf[i] ^ static_cast<USHORT>(vkey + i * 0x1337U));
+        }
+    }
+    FORCEINLINE operator const WCHAR *() const { return plain; }
+};
+
+#define MK_OBF_WSTR(ws) \
+    ([&]() -> ObfWStrStack<sizeof(ws) / sizeof(WCHAR), static_cast<USHORT>((__LINE__ * 0x9E37U) ^ 0xA55AU)> { \
+        static constexpr ObfWStrData<sizeof(ws) / sizeof(WCHAR), static_cast<USHORT>((__LINE__ * 0x9E37U) ^ 0xA55AU)> enc( \
+            ws, MakeMkIdxSeq<sizeof(ws) / sizeof(WCHAR)>::Type()); \
+        return ObfWStrStack<sizeof(ws) / sizeof(WCHAR), static_cast<USHORT>((__LINE__ * 0x9E37U) ^ 0xA55AU)>(enc); \
+    }())
+
+// ============================================================
 // Utils: 驱动内核基础工具类 (纯静态类：哈希计算、导出表解析、字符转换)
 // ============================================================
 class Utils

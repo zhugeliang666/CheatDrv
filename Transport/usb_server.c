@@ -850,7 +850,9 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                 }
             }
 
-            if (cbSendTotal > 0 && (cbSendTotal + USB_SERVER_HEADER_SIZE + cbEstNeeded > USB_SERVER_SLOT_SIZE))
+            BOOLEAN fOverflowFlush = (cbSendTotal + USB_SERVER_HEADER_SIZE + cbEstNeeded > USB_SERVER_SLOT_SIZE);
+            BOOLEAN fPipelineFlush = (g_UsbServer.fHubMode && pCurSendMdl != NULL && cbSendTotal >= USB_SERVER_PIPELINE_FLUSH_BYTES);
+            if (cbSendTotal > 0 && (fOverflowFlush || fPipelineFlush))
             {
                 if ((cbSendTotal & 0x1FF) == 0 && (cbSendTotal + USB_SERVER_HEADER_SIZE <= USB_SERVER_SLOT_SIZE))
                 {
