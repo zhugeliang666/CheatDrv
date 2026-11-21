@@ -15,13 +15,16 @@
 #include <ndis.h>
 
 #define MK_ETH_SERVER_DEFAULT_ETHERTYPE 0x8844
-#define MK_ETH_SERVER_MAX_PACKET_SIZE   (1024 * 1024)
+#define MK_ETH_SERVER_MAX_PACKET_SIZE   0x110000      // 1MB + 64KB (对齐 ADR-0021，256 页散列读 100% 命中 DirectOut)
 #define MK_ETH_SAFE_MTU_PAYLOAD         1400
 #define MK_ETH_SLICE_MAGIC              0x53485445    // 'ETHS'
 #define MK_ETH_POOL_TAG                 'MthE'
-#define MK_ETH_TX_POOL_COUNT            512
+#define MK_ETH_TX_POOL_COUNT            1024
 #define MK_ETH_FRAME_BUF_STRIDE         2048
-#define MK_ETH_SEND_BATCH_SIZE          16
+#define MK_ETH_SEND_BATCH_SIZE          32
+#define MK_ETH_RX_SLOTS                 8
+#define MK_ETH_RX_LARGE_SLOTS           2
+#define MK_ETH_RX_SMALL_SLOT_SIZE       0x10000       // 64KB 请求槽（可容纳 1300+ 页 READSCATTER_REQ）
 
 #define MK_ETH_FLAG_REQUEST             0x0001
 #define MK_ETH_FLAG_RESPONSE            0x0002
@@ -68,13 +71,35 @@ typedef struct _MK_ETH_TX_SLOT
     volatile LONG fInUse;
     PUCHAR pFrameBuf;
     PMDL pMdl;
+    PNET_BUFFER_LIST pNbl;
 } MK_ETH_TX_SLOT, *PMK_ETH_TX_SLOT;
+
+#define MK_ETH_RX_SLOT_IDLE       0
+#define MK_ETH_RX_SLOT_READY      1
+#define MK_ETH_RX_SLOT_PROCESSING 2
+
+typedef struct _MK_ETH_RX_SLOT
+{
+    volatile LONG State;
+    PUCHAR pBuf;
+    ULONG cbBufCap;
+    ULONG cbExpectedTotal;
+    ULONG cbCurrent;
+    ULONG cbSliceStride;
+    ULONG dwSequence;
+    ULONG64 LastTouchTsc;
+    ULONG cSlicesReceived;
+    USHORT cSlicesExpected;
+    UCHAR ClientMac[6];
+    PMK_ETH_ADAPTER_BINDING pAdapter;
+    ULONG64 SliceBitmap[MK_ETH_MAX_SLICES / 64];
+} MK_ETH_RX_SLOT, *PMK_ETH_RX_SLOT;
 
 typedef struct _MK_ETH_SERVER
 {
     MACHENIKE_KERNEL_INTERFACE *UserVar;
     volatile BOOLEAN fRunning;
-    volatile BOOLEAN fProcessing;
+    volatile LONG cRxReady;
     volatile BOOLEAN fWorkerSpinning;
     NDIS_HANDLE ProtocolHandle;
     NDIS_HANDLE NblPoolHandle;
@@ -90,14 +115,8 @@ typedef struct _MK_ETH_SERVER
     KEVENT WorkerWakeEvent;
     PVOID pWorkerThread;
 
-    PUCHAR pRecvAssembleBuf;
-    ULONG cbRecvExpectedTotal;
-    ULONG cbRecvCurrent;
-    ULONG cbRecvSliceStride;
-    ULONG dwLastRecvSequence;
-    ULONG cRecvSlicesReceived;
-    USHORT cRecvSlicesExpected;
-    ULONG64 RecvSliceBitmap[MK_ETH_MAX_SLICES / 64];
+    MK_ETH_RX_SLOT RxSlots[MK_ETH_RX_SLOTS];
+    ULONG RxNextConsumeIdx;
 
     PUCHAR pDirectOutBuf;
     KSPIN_LOCK RecvLock;

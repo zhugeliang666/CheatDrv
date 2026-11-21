@@ -120,6 +120,8 @@ BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN UL
     if (!UserVar)
     {
         DBG("[-] DrvSecurity::ValidateToken failed: UserVar is NULL");
+        ExceptionReporter::Report("DrvSecurity::ValidateToken", STATUS_DEVICE_NOT_READY,
+                                  "Authentication failed: UserVar is NULL");
     }
     else
     {
@@ -136,6 +138,10 @@ BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN UL
         {
             DBG("[-] DrvSecurity::ValidateToken: Mismatch! PID=%u, ReceivedToken=0x%08X, CenterCounter=%llu, Window=%d",
                 ProcessId, CurrentToken, Counter, window);
+            ExceptionReporter::ReportFormat("DrvSecurity::ValidateToken", STATUS_ACCESS_DENIED,
+                                            "Authentication failed: token mismatch PID=%u ReceivedToken=0x%08X "
+                                            "CenterCounter=%llu Window=%d",
+                                            ProcessId, CurrentToken, Counter, window);
             for (LONGLONG i = -window; i <= window; i++)
             {
                 ULONG expToken = CalcToken(UserVar, (ULONGLONG)((LONGLONG)Counter + i), ProcessId);
@@ -165,10 +171,14 @@ BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN UL
     if (!UserVar)
     {
         DBG("[-] DrvSecurity::ValidateToken failed: UserVar is NULL");
+        ExceptionReporter::Report("DrvSecurity::ValidateToken", STATUS_DEVICE_NOT_READY,
+                                  "Authentication failed: UserVar is NULL");
     }
     else if (UserVar->Step == 0)
     {
         DBG("[-] DrvSecurity::ValidateToken failed: UserVar->Step is 0");
+        ExceptionReporter::Report("DrvSecurity::ValidateToken", STATUS_INVALID_DEVICE_STATE,
+                                  "Authentication failed: token step is zero");
     }
     else
     {

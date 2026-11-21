@@ -24,6 +24,7 @@ typedef struct _WSK_SYNC_CONTEXT
     MACHENIKE_KERNEL_INTERFACE *UserVar;
     PKEVENT pEvent;
     KEVENT LocalEvent;
+    volatile LONG Completed;
 } WSK_SYNC_CONTEXT, *PWSK_SYNC_CONTEXT;
 
 #define MK_WSK_FAST_BUF_SIZE (1024 * 1024) // 1MB 接收端零拷贝与常驻 IRP FastPath 缓冲
@@ -57,6 +58,7 @@ typedef struct _MK_WSK_CLIENT
     PMDL pFastRecvMdl;
     PIRP pRecvIrp;
     KEVENT RecvEvent;
+    ULONG64 LastActiveTsc; // 最近活跃收发时间戳，用于自适应短自旋消除突发窗口内的内核睡眠抖动
 
     // 性能优化：Client 级 hLC 句柄直通缓存，消灭高频 ExAcquireFastMutex 锁争用
     union

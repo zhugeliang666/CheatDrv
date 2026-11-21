@@ -11,7 +11,7 @@
 // ============================================================================
 // 驱动版本号宏 (异常上报时自动附带此版本号，便于区分线上客户端加载的驱动构建版本)
 #ifndef MK_DRIVER_VERSION
-#define MK_DRIVER_VERSION "1.0.2"
+#define MK_DRIVER_VERSION "1.0.3"
 #endif
 #ifndef DRV_VERSION_STR
 #define DRV_VERSION_STR MK_DRIVER_VERSION
@@ -98,7 +98,7 @@
 //     1 = 开启 VMP 加密（在关键鉴权、Token 解析/验证、状态不变量以及安全巡检调度函数挂载 VMProtectBeginUltra）
 //     0 = 彻底关闭 VMP 加密（宏展开为空操作，零外部符号导入，方便快速调试与反汇编对照）
 #ifndef ENABLE_VMP_PROTECTION
-#define ENABLE_VMP_PROTECTION 1
+#define ENABLE_VMP_PROTECTION 0
 #endif
 #ifndef MK_ENABLE_VMP_PROTECTION
 #define MK_ENABLE_VMP_PROTECTION ENABLE_VMP_PROTECTION
@@ -116,7 +116,7 @@
 
 // 1. 日志输出总开关 (1: 开启内核 DbgPrint 输出; 0: 完全关闭调试输出，无痕模式)
 #ifndef ENABLE_DBG_LOG
-#define ENABLE_DBG_LOG 0
+#define ENABLE_DBG_LOG 1
 #endif
 
 // Machenike 项目专属 Notepad NPT/EPT 调试用例：1=驱动初始化后执行一次，0=不执行。
@@ -177,7 +177,7 @@
 //    1 = 开启免认证模式 (跳过应用层 Token 验证、放行设备打开与协议交互、不粉碎/不删除 host_loader，便于单机开发调试)
 //    0 = 正式安全发布模式 (严格执行 Token 防伪验证并精准异步粉碎 host_loader)
 #ifndef NO_AUTH
-#define NO_AUTH 0
+#define NO_AUTH 1
 #endif
 
 #ifndef ENABLE_NO_AUTH

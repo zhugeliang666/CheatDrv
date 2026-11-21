@@ -19,19 +19,20 @@ static BOOLEAN g_HubReady = FALSE;
 static PDRIVER_DISPATCH g_pUsbOriginalDispatch = NULL;
 volatile ULONG g_UsbHubLastUsbdStatus = 0;
 
-// ★★★ 全双工重叠 I/O 常驻资源：0 动态池分配、0 动态 IRP 申请 ★★★
-static PIRP g_pHubRecvIrp = NULL;
-static KEVENT g_HubRecvEvent;
-
-typedef struct _HUB_SEND_SLOT
+// ★★★ 全双工重叠 I/O 常驻资源：双缓冲预挂接读 + 双缓冲异步写，0 动态池分配、0 动态 IRP 申请 ★★★
+typedef struct _HUB_IO_SLOT
 {
     PIRP pIrp;
     KEVENT Event;
     struct _URB_BULK_OR_INTERRUPT_TRANSFER Urb;
     BOOLEAN bInFlight;
-} HUB_SEND_SLOT;
+    BOOLEAN bHasSyncResult;
+    NTSTATUS SyncStatus;
+    ULONG SyncBytes;
+} HUB_IO_SLOT;
 
-static HUB_SEND_SLOT g_HubSendSlots[2] = {0};
+static HUB_IO_SLOT g_HubRecvSlots[2] = {0};
+static HUB_IO_SLOT g_HubSendSlots[2] = {0};
 
 #ifdef MmIsAddressValid
 #undef MmIsAddressValid
@@ -697,7 +698,7 @@ static NTSTATUS UsbHub_SyncCompletionRoutine(_In_ PDEVICE_OBJECT DeviceObject, _
     {
         if (g_pUsbHubUserVar && g_pUsbHubUserVar->Func.KeSetEvent)
         {
-            g_pUsbHubUserVar->Func.KeSetEvent(pEvent, IO_NO_INCREMENT, FALSE);
+            g_pUsbHubUserVar->Func.KeSetEvent(pEvent, IO_NETWORK_INCREMENT, FALSE);
         }
     }
 
@@ -963,17 +964,32 @@ NTSTATUS UsbHub_Init(
     if (stackSize < 6)
         stackSize = 6;
 
-    // ★★★ 初始化常驻接收 IRP 与双缓冲发送 IRP（消灭热路径动态 IRP 分配开销）★★★
+    // ★★★ 初始化双缓冲常驻接收 IRP、双缓冲发送 IRP 及预填 URB 模板（消灭热路径动态 IRP 分配与 URB 清零开销）★★★
     if (UserVar && UserVar->Func.IoAllocateIrp && UserVar->Func.KeInitializeEvent)
     {
-        g_pHubRecvIrp = UserVar->Func.IoAllocateIrp(stackSize, FALSE);
-        UserVar->Func.KeInitializeEvent(&g_HubRecvEvent, NotificationEvent, FALSE);
-
         for (int i = 0; i < 2; i++)
         {
+            if (UserVar->Func.RtlZeroMemory)
+            {
+                UserVar->Func.RtlZeroMemory(&g_HubRecvSlots[i], sizeof(HUB_IO_SLOT));
+                UserVar->Func.RtlZeroMemory(&g_HubSendSlots[i], sizeof(HUB_IO_SLOT));
+            }
+
+            g_HubRecvSlots[i].pIrp = UserVar->Func.IoAllocateIrp(stackSize, FALSE);
+            UserVar->Func.KeInitializeEvent(&g_HubRecvSlots[i].Event, NotificationEvent, FALSE);
+            g_HubRecvSlots[i].Urb.Hdr.Length = sizeof(struct _URB_BULK_OR_INTERRUPT_TRANSFER);
+            g_HubRecvSlots[i].Urb.Hdr.Function = URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER;
+            g_HubRecvSlots[i].Urb.Hdr.UsbdDeviceHandle = g_UcxUsbDeviceHandle;
+            g_HubRecvSlots[i].Urb.PipeHandle = g_PipeHandleIn;
+            g_HubRecvSlots[i].Urb.TransferFlags = USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK;
+
             g_HubSendSlots[i].pIrp = UserVar->Func.IoAllocateIrp(stackSize, FALSE);
             UserVar->Func.KeInitializeEvent(&g_HubSendSlots[i].Event, NotificationEvent, FALSE);
-            g_HubSendSlots[i].bInFlight = FALSE;
+            g_HubSendSlots[i].Urb.Hdr.Length = sizeof(struct _URB_BULK_OR_INTERRUPT_TRANSFER);
+            g_HubSendSlots[i].Urb.Hdr.Function = URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER;
+            g_HubSendSlots[i].Urb.Hdr.UsbdDeviceHandle = g_UcxUsbDeviceHandle;
+            g_HubSendSlots[i].Urb.PipeHandle = g_PipeHandleOut;
+            g_HubSendSlots[i].Urb.TransferFlags = USBD_TRANSFER_DIRECTION_OUT;
         }
     }
 
@@ -987,9 +1003,32 @@ VOID UsbHub_Cleanup(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
 
     g_HubReady = FALSE;
 
-    // 优雅排空处于在飞状态的发送 IRP
+    // 优雅排空处于在飞状态的接收与发送 IRP
     for (int i = 0; i < 2; i++)
     {
+        if (g_HubRecvSlots[i].bInFlight && g_HubRecvSlots[i].pIrp)
+        {
+            if (g_pUsbHubUserVar && g_pUsbHubUserVar->Func.IoCancelIrp)
+            {
+                g_pUsbHubUserVar->Func.IoCancelIrp(g_HubRecvSlots[i].pIrp);
+            }
+            if (g_pUsbHubUserVar && g_pUsbHubUserVar->Func.KeWaitForSingleObject)
+            {
+                g_pUsbHubUserVar->Func.KeWaitForSingleObject(&g_HubRecvSlots[i].Event, Executive, KernelMode, FALSE, NULL);
+            }
+            g_HubRecvSlots[i].bInFlight = FALSE;
+        }
+        g_HubRecvSlots[i].bHasSyncResult = FALSE;
+
+        if (g_HubRecvSlots[i].pIrp)
+        {
+            if (g_pUsbHubUserVar && g_pUsbHubUserVar->Func.IoFreeIrp)
+            {
+                g_pUsbHubUserVar->Func.IoFreeIrp(g_HubRecvSlots[i].pIrp);
+            }
+            g_HubRecvSlots[i].pIrp = NULL;
+        }
+
         if (g_HubSendSlots[i].bInFlight && g_HubSendSlots[i].pIrp)
         {
             if (g_pUsbHubUserVar && g_pUsbHubUserVar->Func.IoCancelIrp)
@@ -1002,6 +1041,7 @@ VOID UsbHub_Cleanup(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
             }
             g_HubSendSlots[i].bInFlight = FALSE;
         }
+        g_HubSendSlots[i].bHasSyncResult = FALSE;
 
         if (g_HubSendSlots[i].pIrp)
         {
@@ -1011,15 +1051,6 @@ VOID UsbHub_Cleanup(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
             }
             g_HubSendSlots[i].pIrp = NULL;
         }
-    }
-
-    if (g_pHubRecvIrp)
-    {
-        if (g_pUsbHubUserVar && g_pUsbHubUserVar->Func.IoFreeIrp)
-        {
-            g_pUsbHubUserVar->Func.IoFreeIrp(g_pHubRecvIrp);
-        }
-        g_pHubRecvIrp = NULL;
     }
 
     g_PipeHandleIn = NULL;
@@ -1206,97 +1237,148 @@ NTSTATUS UsbHub_ResetPipe(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ BOOLEAN
 BOOLEAN UsbHub_IsReady(VOID) { return g_HubReady; }
 BOOLEAN UsbHub_HasAceInfo(VOID) { return g_bAceDetected; }
 
-// ★★★ 常驻 IRP 与预构建 MDL 零分配快速读 ★★★
-NTSTATUS UsbHub_BulkReadFast(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _Out_ PVOID pBuf, _In_ PMDL pMdl, _In_ ULONG cbBuf,
-                             _Out_ PULONG pcbRead)
+// ★★★ 双缓冲异步预挂接读（xHCI IN DMA 与 CPU RPC 处理 100% 重叠，零动态分配、零 URB 清零）★★★
+NTSTATUS UsbHub_BulkReadAsync(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ ULONG slotIndex, _In_ PVOID pBuf, _In_ PMDL pMdl,
+                              _In_ ULONG cbBuf)
 {
-    if (pcbRead)
-        *pcbRead = 0;
+    if (slotIndex >= 2)
+        return STATUS_INVALID_PARAMETER;
     if (!g_HubReady || !g_PipeHandleIn || !g_pTargetPdo || !g_pUsbOriginalDispatch)
         return STATUS_DEVICE_NOT_READY;
-    if (!pBuf || cbBuf == 0)
+    if (!pBuf || cbBuf == 0 || !pMdl || pBuf != MmGetMdlVirtualAddress(pMdl))
         return STATUS_INVALID_PARAMETER;
 
-    // 防御性校验：若传入的 pBuf 并非从 pMdl 虚拟基址起始（例如带有 cbRemain 残片偏移），安全回退到动态 MDL 分配
-    if (!g_pHubRecvIrp || (pMdl && pBuf != MmGetMdlVirtualAddress(pMdl)))
+    HUB_IO_SLOT *pSlot = &g_HubRecvSlots[slotIndex];
+    if (!pSlot->pIrp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    if (pSlot->bInFlight)
     {
-        return UsbHub_BulkRead(UserVar, pBuf, cbBuf, 500, FALSE, pcbRead);
+        UsbHub_WaitReadSlot(UserVar, slotIndex, NULL);
     }
+    pSlot->bHasSyncResult = FALSE;
 
-    struct _URB_BULK_OR_INTERRUPT_TRANSFER urb;
-    UserVar->Func.RtlZeroMemory(&urb, sizeof(urb));
-    urb.Hdr.Length = sizeof(struct _URB_BULK_OR_INTERRUPT_TRANSFER);
-    urb.Hdr.Function = URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER;
-    urb.Hdr.UsbdDeviceHandle = g_UcxUsbDeviceHandle;
-    urb.PipeHandle = g_PipeHandleIn;
-    urb.TransferFlags = USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK;
-    urb.TransferBufferLength = cbBuf;
-    urb.TransferBufferMDL = pMdl;
-    urb.TransferBuffer = pBuf;
+    // 复用预初始化 URB 模板，仅更新可变字段
+    pSlot->Urb.Hdr.Status = 0;
+    pSlot->Urb.Hdr.UsbdFlags = 0;
+    pSlot->Urb.TransferBufferLength = cbBuf;
+    pSlot->Urb.TransferBufferMDL = pMdl;
+    pSlot->Urb.TransferBuffer = pBuf;
+    pSlot->Urb.UrbLink = NULL;
 
-    PIRP pIrp = g_pHubRecvIrp;
+    PIRP pIrp = pSlot->pIrp;
     UserVar->Func.IoReuseIrp(pIrp, STATUS_SUCCESS);
 
     if (UserVar->Func.KeClearEvent)
-        UserVar->Func.KeClearEvent(&g_HubRecvEvent);
+        UserVar->Func.KeClearEvent(&pSlot->Event);
     else
-        UserVar->Func.KeInitializeEvent(&g_HubRecvEvent, NotificationEvent, FALSE);
+        UserVar->Func.KeInitializeEvent(&pSlot->Event, NotificationEvent, FALSE);
 
     PIO_STACK_LOCATION nextSp = IoGetNextIrpStackLocation(pIrp);
     nextSp->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
     nextSp->Parameters.DeviceIoControl.IoControlCode = IOCTL_INTERNAL_USB_SUBMIT_URB;
-    nextSp->Parameters.Others.Argument1 = &urb;
+    nextSp->Parameters.Others.Argument1 = &pSlot->Urb;
     nextSp->DeviceObject = g_pTargetPdo;
 
-    IoSetCompletionRoutine(pIrp, UsbHub_SyncCompletionRoutine, &g_HubRecvEvent, TRUE, TRUE, TRUE);
+    IoSetCompletionRoutine(pIrp, UsbHub_SyncCompletionRoutine, &pSlot->Event, TRUE, TRUE, TRUE);
 
     pIrp->CurrentLocation--;
     pIrp->Tail.Overlay.CurrentStackLocation--;
     IoGetCurrentIrpStackLocation(pIrp)->DeviceObject = g_pTargetPdo;
 
+    pSlot->bInFlight = TRUE;
     NTSTATUS status = g_pUsbOriginalDispatch(g_pTargetPdo, pIrp);
 
     if (status == STATUS_PENDING)
     {
-        LARGE_INTEGER Timeout;
-        Timeout.QuadPart = -10 * 1000 * 500; // 500ms 守护轮询
-        while (TRUE)
+        return STATUS_SUCCESS;
+    }
+
+    pSlot->bInFlight = FALSE;
+    pSlot->SyncStatus = pIrp->IoStatus.Status;
+    pSlot->SyncBytes = NT_SUCCESS(pSlot->SyncStatus) ? pSlot->Urb.TransferBufferLength : 0;
+    pSlot->bHasSyncResult = TRUE;
+    return STATUS_SUCCESS;
+}
+
+// ★★★ 等待指定预挂接接收槽位完成并返回结果 ★★★
+NTSTATUS UsbHub_WaitReadSlot(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ ULONG slotIndex, _Out_opt_ PULONG pcbRead)
+{
+    if (pcbRead)
+        *pcbRead = 0;
+    if (slotIndex >= 2)
+        return STATUS_INVALID_PARAMETER;
+
+    HUB_IO_SLOT *pSlot = &g_HubRecvSlots[slotIndex];
+    if (!pSlot->pIrp)
+        return STATUS_DEVICE_NOT_READY;
+
+    if (pSlot->bHasSyncResult)
+    {
+        pSlot->bHasSyncResult = FALSE;
+        g_UsbHubLastUsbdStatus = (ULONG)pSlot->Urb.Hdr.Status;
+        if (pcbRead)
+            *pcbRead = pSlot->SyncBytes;
+        return pSlot->SyncStatus;
+    }
+
+    if (!pSlot->bInFlight)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    NTSTATUS status = STATUS_SUCCESS;
+    LARGE_INTEGER Timeout;
+    Timeout.QuadPart = -10 * 1000 * 500; // 500ms 守护轮询
+
+    while (TRUE)
+    {
+        NTSTATUS waitStatus = UserVar->Func.KeWaitForSingleObject(&pSlot->Event, Executive, KernelMode, FALSE, &Timeout);
+        if (waitStatus == STATUS_SUCCESS)
         {
-            NTSTATUS waitStatus = UserVar->Func.KeWaitForSingleObject(&g_HubRecvEvent, Executive, KernelMode, FALSE, &Timeout);
-            if (waitStatus == STATUS_SUCCESS)
+            status = pSlot->pIrp->IoStatus.Status;
+            break;
+        }
+        if (waitStatus == STATUS_TIMEOUT)
+        {
+            if (!g_UsbServer.fRunning)
             {
-                status = pIrp->IoStatus.Status;
+                if (UserVar->Func.IoCancelIrp)
+                    UserVar->Func.IoCancelIrp(pSlot->pIrp);
+                UserVar->Func.KeWaitForSingleObject(&pSlot->Event, Executive, KernelMode, FALSE, NULL);
+                status = pSlot->pIrp->IoStatus.Status;
                 break;
-            }
-            if (waitStatus == STATUS_TIMEOUT)
-            {
-                if (!g_UsbServer.fRunning)
-                {
-                    if (UserVar->Func.IoCancelIrp)
-                        UserVar->Func.IoCancelIrp(pIrp);
-                    UserVar->Func.KeWaitForSingleObject(&g_HubRecvEvent, Executive, KernelMode, FALSE, NULL);
-                    status = pIrp->IoStatus.Status;
-                    break;
-                }
             }
         }
     }
-    else
-    {
-        status = pIrp->IoStatus.Status;
-    }
-    g_UsbHubLastUsbdStatus = (ULONG)urb.Hdr.Status;
 
-    if (NT_SUCCESS(status))
-    {
-        if (pcbRead)
-            *pcbRead = urb.TransferBufferLength;
-    }
+    pSlot->bInFlight = FALSE;
+    g_UsbHubLastUsbdStatus = (ULONG)pSlot->Urb.Hdr.Status;
 
+    if (NT_SUCCESS(status) && pcbRead)
+    {
+        *pcbRead = pSlot->Urb.TransferBufferLength;
+    }
     return status;
 }
 
-// ★★★ 双缓冲异步提交发送（0 阻塞、与接收端全双工重叠流水线）★★★
+// ★★★ 取消并排空所有处于在飞状态的接收槽位 ★★★
+VOID UsbHub_CancelReadSlots(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
+{
+    for (int i = 0; i < 2; i++)
+    {
+        HUB_IO_SLOT *pSlot = &g_HubRecvSlots[i];
+        if (pSlot->bInFlight && pSlot->pIrp)
+        {
+            if (UserVar && UserVar->Func.IoCancelIrp)
+                UserVar->Func.IoCancelIrp(pSlot->pIrp);
+            if (UserVar && UserVar->Func.KeWaitForSingleObject)
+                UserVar->Func.KeWaitForSingleObject(&pSlot->Event, Executive, KernelMode, FALSE, NULL);
+            pSlot->bInFlight = FALSE;
+        }
+        pSlot->bHasSyncResult = FALSE;
+    }
+}
+
+// ★★★ 双缓冲异步提交发送（0 阻塞、与接收端全双工重叠流水线、复用预初始化 URB 模板）★★★
 NTSTATUS UsbHub_BulkWriteAsync(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ ULONG slotIndex, _In_ PVOID pBuf, _In_ PMDL pMdl,
                                _In_ ULONG cbBuf)
 {
@@ -1307,7 +1389,7 @@ NTSTATUS UsbHub_BulkWriteAsync(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ UL
     if (!pBuf || cbBuf == 0)
         return STATUS_INVALID_PARAMETER;
 
-    HUB_SEND_SLOT *pSlot = &g_HubSendSlots[slotIndex];
+    HUB_IO_SLOT *pSlot = &g_HubSendSlots[slotIndex];
     if (!pSlot->pIrp)
     {
         ULONG cbWritten = 0;
@@ -1320,15 +1402,13 @@ NTSTATUS UsbHub_BulkWriteAsync(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ UL
         UsbHub_WaitWriteSlot(UserVar, slotIndex, NULL);
     }
 
-    UserVar->Func.RtlZeroMemory(&pSlot->Urb, sizeof(pSlot->Urb));
-    pSlot->Urb.Hdr.Length = sizeof(struct _URB_BULK_OR_INTERRUPT_TRANSFER);
-    pSlot->Urb.Hdr.Function = URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER;
-    pSlot->Urb.Hdr.UsbdDeviceHandle = g_UcxUsbDeviceHandle;
-    pSlot->Urb.PipeHandle = g_PipeHandleOut;
-    pSlot->Urb.TransferFlags = USBD_TRANSFER_DIRECTION_OUT;
+    // 复用预初始化 URB 模板，仅更新可变字段
+    pSlot->Urb.Hdr.Status = 0;
+    pSlot->Urb.Hdr.UsbdFlags = 0;
     pSlot->Urb.TransferBufferLength = cbBuf;
     pSlot->Urb.TransferBufferMDL = pMdl;
     pSlot->Urb.TransferBuffer = pBuf;
+    pSlot->Urb.UrbLink = NULL;
 
     PIRP pIrp = pSlot->pIrp;
     UserVar->Func.IoReuseIrp(pIrp, STATUS_SUCCESS);
@@ -1368,7 +1448,7 @@ NTSTATUS UsbHub_WaitWriteSlot(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ ULO
     if (slotIndex >= 2)
         return STATUS_INVALID_PARAMETER;
 
-    HUB_SEND_SLOT *pSlot = &g_HubSendSlots[slotIndex];
+    HUB_IO_SLOT *pSlot = &g_HubSendSlots[slotIndex];
     if (!pSlot->pIrp)
         return STATUS_SUCCESS;
 

@@ -33,9 +33,9 @@ extern BOOLEAN MachenikeGetCpuid(ULONG FunctionId, PULONG pEax, PULONG pEbx, PUL
 // 1. 驻留缓存：PTE 映射后不频繁清除，命中直接纳秒级内存解引用读取
 // 2. 硬件级反 ACE/EDR：显式启用 Bit 63 NX (No-Execute) 标志位，杜绝 W+X 异常
 // 3. 读写分离权限：读操作强制 Read-Only (NX=1, RW=0)，仅写操作开启 Write=1
-// 4. 并发无锁快路径：1024 槽黄金平衡斐波那契散列 + Sequence Lock 极速无锁并发读取，零锁竞争
+// 4. 并发无锁快路径：4096 槽黄金平衡斐波那契散列 + Sequence Lock 极速无锁并发读取，零锁竞争
 // ============================================================================
-#define LC_PTE_SLOT_COUNT 1024
+#define LC_PTE_SLOT_COUNT 4096
 #define LC_PTE_INVALID_PFN 0xFFFFFFFFFFFFFFFFULL
 
 // PTE 属性标志常量
@@ -51,11 +51,17 @@ typedef struct _LC_PTE_SLOT
     PVOID pMappedPage;
     ULONG64 *pPteVa;
     ULONG64 OriginalPte;
-    volatile ULONG64 CachedPfn; // 驻留映射的物理页帧号 (PhysAddr >> 12)
-    volatile LONG isWritable;   // 当前槽位是否具备可写权限
-    volatile LONG Lock;         // 槽位重映射排他自旋锁
-    volatile LONG Sequence;     // 槽位版本序列号 (偶数=稳定可读，奇数=换页修改中)
+    volatile ULONG64 CachedPfn;   // 驻留映射的物理页帧号 (PhysAddr >> 12)
+    volatile LONG64 TlbValidMask; // 已刷新当前 CachedPfn 本地硬件 TLB 的逻辑核位图 (64 核)
+    volatile LONG isWritable;     // 当前槽位是否具备可写权限
+    volatile LONG Lock;           // 槽位重映射排他自旋锁
+    volatile LONG Sequence;       // 槽位版本序列号 (偶数=稳定可读，奇数=换页修改中)
 } LC_PTE_SLOT, *PLC_PTE_SLOT;
+
+static __forceinline LONG64 LcPte_GetCurrentCpuBit(VOID)
+{
+    return (1LL << (__readgsbyte(0x184) & 63U));
+}
 
 typedef struct _LC_PTE_ENGINE
 {
@@ -267,6 +273,7 @@ static NTSTATUS LcPteEngine_Init(VOID)
         slot->pPteVa = (ULONG64 *)(g_PteEngine.PteBase + (((ULONG64)slot->pMappedPage >> 9) & 0x7FFFFFFFF8ULL));
         slot->OriginalPte = *slot->pPteVa;
         slot->CachedPfn = LC_PTE_INVALID_PFN;
+        slot->TlbValidMask = 0;
         slot->isWritable = 0;
         slot->Lock = 0;
         slot->Sequence = 0;
@@ -293,6 +300,7 @@ static VOID LcPteEngine_Cleanup(VOID)
         slot->pMappedPage = NULL;
         slot->pPteVa = NULL;
         slot->CachedPfn = LC_PTE_INVALID_PFN;
+        slot->TlbValidMask = 0;
         slot->isWritable = 0;
         slot->Lock = 0;
         slot->Sequence = 0;
@@ -328,16 +336,17 @@ static BOOLEAN LcPte_CopyPhysical(_In_ ULONG64 PhysAddr, _Inout_ PVOID Buffer, _
     PLC_PTE_SLOT slot = &g_PteEngine.Slots[slotIndex];
 
     // ========================================================================
-    // 快路径 (Fast-Path)：基于 Sequence Lock (序列锁) 的读读全并发无锁直读
-    // 1. 无需排他获取 slot->Lock，允许多个并发线程同时直读同一物理页！
-    // 2. 只有在 slot->Sequence 为偶数（无并发换页）且 CachedPfn 严格匹配时执行。
-    // 3. 读取完毕后再次比对 Sequence 与 CachedPfn，确保读取期间未发生任何换页覆写。
+    // 快路径 (Fast-Path)：基于 Sequence Lock + 跨核 TLB 有效位图的并发无锁直读
+    // 1. 无需排他获取 slot->Lock，允许同核/已刷 TLB 核心同时直读同一物理页
+    // 2. 只有在 Sequence 为偶数、CachedPfn 匹配且当前 CPU 核本地 TLB 已刷新当前映射时放行
+    // 3. 读取前后校验 Sequence、CachedPfn 与起止核心本地 TLB 有效性，阻断换页覆盖及跨核脏读
     // ========================================================================
     if (!fWrite)
     {
         LONG seq1 = slot->Sequence;
         _ReadWriteBarrier(); // 编译器屏障：阻断指令乱序，确保读取 sequence 发生在内存拷贝之前
-        if ((seq1 & 1) == 0 && slot->CachedPfn == targetPfn)
+        LONG64 startCpuBit = LcPte_GetCurrentCpuBit();
+        if ((seq1 & 1) == 0 && slot->CachedPfn == targetPfn && (slot->TlbValidMask & startCpuBit) != 0)
         {
             PUCHAR pTarget = (PUCHAR)slot->pMappedPage + (PhysAddr & 0xFFFULL);
             BOOLEAN fFastSuccess = FALSE;
@@ -351,9 +360,10 @@ static BOOLEAN LcPte_CopyPhysical(_In_ ULONG64 PhysAddr, _Inout_ PVOID Buffer, _
                 fFastSuccess = FALSE;
             }
 
-            _ReadWriteBarrier(); // 编译器屏障：确保内存拷贝完成后再比对版本序列号
-            // 二次校验版本序列号与 PFN：若一致，证明读取全过程数据处于原子稳定态，直接返回！
-            if (fFastSuccess && slot->Sequence == seq1 && slot->CachedPfn == targetPfn)
+            _ReadWriteBarrier(); // 编译器屏障：确保内存拷贝完成后再比对版本序列号与当前核心 TLB 状态
+            LONG64 endCpuBit = LcPte_GetCurrentCpuBit();
+            // 二次校验版本序列号、PFN 与当前核心 TLB 位：确保读取全程未换页且未迁入未刷新 TLB 的核心
+            if (fFastSuccess && slot->Sequence == seq1 && slot->CachedPfn == targetPfn && (slot->TlbValidMask & endCpuBit) != 0)
             {
 #if LC_ENABLE_READ_STATS
                 LcPte_RecordReadStat(Size, TRUE);
@@ -364,7 +374,7 @@ static BOOLEAN LcPte_CopyPhysical(_In_ ULONG64 PhysAddr, _Inout_ PVOID Buffer, _
     }
 
     // ========================================================================
-    // 慢路径 (Slow-Path)：Cache Miss 或并发换页争用
+    // 慢路径 (Slow-Path)：Cache Miss、并发换页争用或跨核首次命中补刷本地 TLB
     // 获取该 Slot 专属自旋锁，采用轻量阶梯式退避 (Ladder Backoff)，杜绝微架构长时间卡顿
     // ========================================================================
     ULONG spinCount = 0;
@@ -405,8 +415,10 @@ static BOOLEAN LcPte_CopyPhysical(_In_ ULONG64 PhysAddr, _Inout_ PVOID Buffer, _
         // 核心序列锁机制：先递增 Sequence 使其变奇数，宣告快路径此槽正在换页，禁止采用
         _InterlockedIncrement(&slot->Sequence);
 
-        // 清空 CachedPfn，阻断并发快路径脏读
-        _InterlockedExchange64((volatile LONG64 *)&slot->CachedPfn, (LONG64)LC_PTE_INVALID_PFN);
+        // 已持有排他锁且 Sequence 为奇数，快路径已完全阻断：用普通写 + 编译器屏障替代冗余 LOCK 总线锁
+        slot->CachedPfn = LC_PTE_INVALID_PFN;
+        slot->TlbValidMask = 0;
+        _ReadWriteBarrier();
 
         // 强制开启 Bit 63 NX (No-Execute，防 W+X 违规与 ACE 扫描)
         // 读操作严格赋予只读权限 (RW=0)，无 Global 标志防多核 TLB 永久残留
@@ -418,10 +430,23 @@ static BOOLEAN LcPte_CopyPhysical(_In_ ULONG64 PhysAddr, _Inout_ PVOID Buffer, _
         __invlpg(slot->pMappedPage); // 刷新当前 CPU 核心的 TLB
         slot->isWritable = fWrite ? 1 : 0;
 
-        _InterlockedExchange64((volatile LONG64 *)&slot->CachedPfn, (LONG64)targetPfn);
+        // 先写入当前已刷新核心的 TLB 位与 CachedPfn，最后由原子递增 Sequence 为偶数统一 Release 发布
+        slot->TlbValidMask = LcPte_GetCurrentCpuBit();
+        slot->CachedPfn = targetPfn;
+        _ReadWriteBarrier();
 
         // 递增 Sequence 恢复为偶数，宣告换页完毕，快路径重新放行并发直读
         _InterlockedIncrement(&slot->Sequence);
+    }
+    else
+    {
+        // 槽位 PFN 已匹配，但当前逻辑核可能从未刷新过该虚址对应的本地硬件 TLB
+        LONG64 curCpuBit = LcPte_GetCurrentCpuBit();
+        if ((slot->TlbValidMask & curCpuBit) == 0)
+        {
+            __invlpg(slot->pMappedPage);
+            _InterlockedOr64(&slot->TlbValidMask, curCpuBit);
+        }
     }
 
     PUCHAR pTarget = (PUCHAR)slot->pMappedPage + (PhysAddr & 0xFFFULL);
@@ -431,6 +456,15 @@ static BOOLEAN LcPte_CopyPhysical(_In_ ULONG64 PhysAddr, _Inout_ PVOID Buffer, _
         if (!fWrite)
         {
             __movsb((PUCHAR)Buffer, pTarget, Size);
+            _ReadWriteBarrier();
+            // 防范 PASSIVE_LEVEL 下拷贝途中发生罕见跨核调度迁移至未刷新 TLB 的核
+            LONG64 postCpuBit = LcPte_GetCurrentCpuBit();
+            if ((slot->TlbValidMask & postCpuBit) == 0)
+            {
+                __invlpg(slot->pMappedPage);
+                _InterlockedOr64(&slot->TlbValidMask, postCpuBit);
+                __movsb((PUCHAR)Buffer, pTarget, Size);
+            }
         }
         else
         {
@@ -491,10 +525,6 @@ ULONG LcPte_ReadPhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf, ULONG cou
 #endif
             break;
         }
-        if (FALSE)
-        {
-            break;
-        }
 
         uReadOffset += toRead;
     }
@@ -539,11 +569,6 @@ static ULONG LcPte_WritePhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf, U
                 continue;
             }
 #endif
-            DBG("[-] LcPte_WritePhysical: Failed at PA=0x%016llX (offset=%lu/%lu)", currentPa, uWriteOffset, count);
-            break;
-        }
-        if (FALSE)
-        {
             DBG("[-] LcPte_WritePhysical: Failed at PA=0x%016llX (offset=%lu/%lu)", currentPa, uWriteOffset, count);
             break;
         }

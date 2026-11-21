@@ -1,7 +1,7 @@
 # ADR-0004: 轻量级 System PTE 驻留窗口缓存与 CR3 页表分级缓存架构
 
-- **状态**: 已采纳 (2026-10-14 架构精简优化：收敛至 1024 槽黄金平衡 + 斐波那契散列 + 序列锁读读并发 + 零拷贝原位直读)
-- **日期**: 2026-10-11 (更新于 2026-10-14)
+- **状态**: 已采纳 (2026-11-14 修复常驻 PTE 跨核硬件 TLB 脏读：引入 64 位核有效位图 `TlbValidMask`)
+- **日期**: 2026-10-11 (更新于 2026-11-14)
 - **上下文与痛点**:
   - 在 commit `ba7b865` 中，为规避反作弊对 `\Device\PhysicalMemory` 句柄的扫描审计，驱动将底层内存访问切换为基于 System PTE 的动态重映射。
   - 然而原始重映射模型缺乏缓存机制，每次物理内存读取（哪怕仅 8 字节）均硬性执行 `_disable()` 关中断、`KfRaiseIrql(DISPATCH_LEVEL)` 提升中断优先级、两次写 PTE 属性以及两次硬件强序列化指令 `__invlpg`（刷新 TLB）。
@@ -36,3 +36,11 @@
   - **严禁无锁裸读且不设双重校验**：快路径必须通过 Sequence Lock 进行版本前后一致性校验，慢路径换页前必须清空 PFN 缓存，杜绝物理页串页脏读；
   - **严禁使用 Global 属性**：System PTE 作为物理读写动态窗口，禁止标记为 Global 页，防止硬件 MMU 跨核脏读；
   - **IRQL 规范**：驻留缓存 Fast-Path 处于普通内核虚拟内存解引用模式，完全支持 PASSIVE_LEVEL 与 DISPATCH_LEVEL 安全并发访问。
+
+- **2026-11-14 跨核硬件 TLB 脏读根因与修复闭环 (`LeechCoreEngine.cpp`)**:
+  - **根因**：`__invlpg` 指令仅刷新执行该指令的当前 CPU 核心本地 TLB。当 `WskServerThread` / `UsbServer` / `EthServer` DPC 在多核间迁移调度时，Core 1 换页改写 `*slot->pPteVa` 并更新 `CachedPfn` 后，Core 0 本地 TLB 仍残留旧 PFN 映射；Core 0 后续进入快路径命中 `CachedPfn == targetPfn` 直接解引用 `pMappedPage`，触发跨核硬件 TLB 脏读返回旧物理页数据。
+  - **修复**：在 `LC_PTE_SLOT` 中引入 `volatile LONG64 TlbValidMask`（基于 `__readgsbyte(0x184) & 63U` 的 64 核掩码）：
+    1. 慢路径换页先清零 `TlbValidMask`，写新 PTE 并 `__invlpg` 后，仅置位当前核 bit；
+    2. 快路径严格校验 `(seq1 & 1) == 0 && CachedPfn == targetPfn && (TlbValidMask & startCpuBit) != 0`，并在 `__movsb` 后再次比对 `Sequence`、`CachedPfn` 与 `endCpuBit`；
+    3. 当槽位 `CachedPfn` 已命中但当前核心掩码位为 0 时，由慢路径获取 `slot->Lock` 后补做当前核 `__invlpg` 并原子 `_InterlockedOr64` 置位 `TlbValidMask`。
+  - **死代码清理**：移除 `LcPte_ReadPhysicalContiguous` 与 `LcPte_WritePhysicalContiguous` 中冗余 `if (FALSE)` 死分支。

@@ -164,6 +164,438 @@ static bool TestTriggerDriverReport(const char *targetUrl)
     return true;
 }
 
+#include <winioctl.h>
+
+#ifndef IOCTL_MK_SEND_KEY
+#define IOCTL_MK_SEND_KEY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x910, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define MK_KEY_FLAG_MAKE  0x0000
+#define MK_KEY_FLAG_BREAK 0x0001
+#define MK_KEY_FLAG_E0    0x0002
+#define MK_KEY_FLAG_E1    0x0004
+#define MK_KEY_FLAG_CLICK 0x8000
+
+#define MK_KEY_MOD_LCTRL  0x01
+#define MK_KEY_MOD_LSHIFT 0x02
+#define MK_KEY_MOD_LALT   0x04
+#define MK_KEY_MOD_LWIN   0x08
+#define MK_KEY_MOD_RCTRL  0x10
+#define MK_KEY_MOD_RSHIFT 0x20
+#define MK_KEY_MOD_RALT   0x40
+#define MK_KEY_MOD_RWIN   0x80
+
+#pragma pack(push, 8)
+typedef struct _MK_KEY_INPUT_REQ
+{
+    USHORT MakeCode;
+    USHORT Flags;
+    USHORT UnitId;
+    UCHAR  ModifierMask;
+    UCHAR  Reserved;
+    ULONG  HoldMs;
+    ULONG  ExtraInformation;
+} MK_KEY_INPUT_REQ, *PMK_KEY_INPUT_REQ;
+#pragma pack(pop)
+static_assert(sizeof(MK_KEY_INPUT_REQ) == 16, "MK_KEY_INPUT_REQ ABI mismatch");
+#endif
+
+#ifndef IOCTL_MK_SET_WINDOW_TOPMOST
+#define IOCTL_MK_SET_WINDOW_TOPMOST CTL_CODE(FILE_DEVICE_UNKNOWN, 0x911, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define MK_WND_FLAG_TOPMOST         0x0001
+#define MK_WND_FLAG_NOTOPMOST       0x0002
+#define MK_WND_FLAG_FOREGROUND      0x0004
+#define MK_WND_FLAG_NOACTIVATE      0x0008
+
+#pragma pack(push, 8)
+typedef struct _MK_SET_WINDOW_TOPMOST_REQ
+{
+    ULONG64 hWnd;
+    ULONG   Flags;
+    ULONG   SyscallSetWindowPos;
+    ULONG   SyscallCallHwndLock;
+    ULONG   HwndLockRoutine;
+} MK_SET_WINDOW_TOPMOST_REQ, *PMK_SET_WINDOW_TOPMOST_REQ;
+#pragma pack(pop)
+static_assert(sizeof(MK_SET_WINDOW_TOPMOST_REQ) == 24, "MK_SET_WINDOW_TOPMOST_REQ ABI mismatch");
+#endif
+
+static bool ParseKeyToken(const char *tok, USHORT *outScanCode, USHORT *outExtFlags)
+{
+    if (!tok || !*tok || !outScanCode || !outExtFlags)
+        return false;
+
+    *outScanCode = 0;
+    *outExtFlags = 0;
+
+    // 支持直接输入十六进制扫描码 (如 0x1E)
+    if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X'))
+    {
+        unsigned long v = strtoul(tok, nullptr, 16);
+        if (v > 0 && v <= 0xFFFF)
+        {
+            *outScanCode = (USHORT)v;
+            return true;
+        }
+        return false;
+    }
+
+    UINT vk = 0;
+    bool isE0 = false;
+
+    if (strlen(tok) == 1)
+    {
+        char ch = tok[0];
+        if (ch >= 'a' && ch <= 'z')
+            vk = (UINT)('A' + (ch - 'a'));
+        else if (ch >= 'A' && ch <= 'Z')
+            vk = (UINT)ch;
+        else if (ch >= '0' && ch <= '9')
+            vk = (UINT)ch;
+    }
+    else if (_stricmp(tok, "enter") == 0)
+        vk = VK_RETURN;
+    else if (_stricmp(tok, "space") == 0)
+        vk = VK_SPACE;
+    else if (_stricmp(tok, "esc") == 0 || _stricmp(tok, "escape") == 0)
+        vk = VK_ESCAPE;
+    else if (_stricmp(tok, "tab") == 0)
+        vk = VK_TAB;
+    else if (_stricmp(tok, "backspace") == 0 || _stricmp(tok, "bksp") == 0)
+        vk = VK_BACK;
+    else if (_stricmp(tok, "up") == 0)
+    {
+        vk = VK_UP;
+        isE0 = true;
+    }
+    else if (_stricmp(tok, "down") == 0)
+    {
+        vk = VK_DOWN;
+        isE0 = true;
+    }
+    else if (_stricmp(tok, "left") == 0)
+    {
+        vk = VK_LEFT;
+        isE0 = true;
+    }
+    else if (_stricmp(tok, "right") == 0)
+    {
+        vk = VK_RIGHT;
+        isE0 = true;
+    }
+    else if (_stricmp(tok, "ctrl") == 0 || _stricmp(tok, "lctrl") == 0)
+        vk = VK_LCONTROL;
+    else if (_stricmp(tok, "shift") == 0 || _stricmp(tok, "lshift") == 0)
+        vk = VK_LSHIFT;
+    else if (_stricmp(tok, "alt") == 0 || _stricmp(tok, "lalt") == 0)
+        vk = VK_LMENU;
+    else if (_stricmp(tok, "win") == 0 || _stricmp(tok, "lwin") == 0)
+    {
+        vk = VK_LWIN;
+        isE0 = true;
+    }
+    else if ((tok[0] == 'f' || tok[0] == 'F') && tok[1] >= '1' && tok[1] <= '9')
+    {
+        int fn = atoi(tok + 1);
+        if (fn >= 1 && fn <= 12)
+            vk = (UINT)(VK_F1 + fn - 1);
+    }
+
+    if (vk == 0)
+        return false;
+
+    UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    if (sc == 0)
+        return false;
+
+    *outScanCode = (USHORT)(sc & 0xFF);
+    *outExtFlags = isE0 ? MK_KEY_FLAG_E0 : 0;
+    return true;
+}
+
+static bool RunKeyboardInputTest(bool interactive)
+{
+    printf("\n=======================================================\n");
+    printf(" [Test] Driver-Level Keyboard Input IOCTL Test\n");
+    printf("=======================================================\n");
+
+    DRV_BOOT_CONFIG_EX cfgEx = {};
+    cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
+    cfgEx.Base.TransportMode = 0;
+    cfgEx.Base.Port = 0;
+    uint64_t k1 = DEFAULT_TEST_SESSION_TOKEN;
+    uint64_t k2 = ~DEFAULT_TEST_SESSION_TOKEN;
+    memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
+    memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
+
+    HANDLE hDevice = OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                                                FILE_SHARE_READ | FILE_SHARE_WRITE, 10, 100, &cfgEx);
+    if (hDevice == INVALID_HANDLE_VALUE)
+    {
+        LOG_ERR("OpenDriverDeviceCompatible failed (GLE=%lu, please verify SingleMode/Normal driver is loaded)",
+                GetLastError());
+        return false;
+    }
+    LOG_OK("Connected to driver device '%ls'.", MK_USER_DEVICE_NAME);
+
+    while (true)
+    {
+        printf("\n Enter key (e.g. a, enter, space, f1, up, 0x1E) or 'q' to quit: ");
+        fflush(stdout);
+
+        char keyBuf[64] = {};
+        if (!fgets(keyBuf, sizeof(keyBuf), stdin))
+            break;
+        char *p = keyBuf;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        char *end = p + strlen(p);
+        while (end > p && (*(end - 1) == '\r' || *(end - 1) == '\n' || *(end - 1) == ' ' || *(end - 1) == '\t'))
+            *(--end) = '\0';
+
+        if (*p == '\0')
+            continue;
+        if (_stricmp(p, "q") == 0 || _stricmp(p, "quit") == 0 || _stricmp(p, "exit") == 0)
+            break;
+
+        USHORT scanCode = 0, extFlags = 0;
+        if (!ParseKeyToken(p, &scanCode, &extFlags))
+        {
+            LOG_WARN("Unrecognized key '%s'. Try single char (a-z,0-9), name (enter/space/up/f1), or hex (0x1E).", p);
+            continue;
+        }
+
+        printf(" Select action: [1] Click(Default)  [2] Hold(ms)  [3] Make(Down)  [4] Break(Up)  [5] Ctrl+Key\n");
+        printf(" Action [1-5]: ");
+        fflush(stdout);
+
+        char actBuf[32] = {};
+        if (!fgets(actBuf, sizeof(actBuf), stdin))
+            break;
+        int action = atoi(actBuf);
+        if (action < 1 || action > 5)
+            action = 1;
+
+        MK_KEY_INPUT_REQ req = {};
+        req.MakeCode = scanCode;
+        req.UnitId = 0xFFFF; // 广播至所有已解析的 KeyboardClass 设备，避开多键盘虚设备遮蔽
+
+        if (action == 1)
+        {
+            req.Flags = (USHORT)(extFlags | MK_KEY_FLAG_CLICK);
+        }
+        else if (action == 2)
+        {
+            printf(" Hold duration in ms (default 500): ");
+            fflush(stdout);
+            char msBuf[32] = {};
+            ULONG holdMs = 500;
+            if (fgets(msBuf, sizeof(msBuf), stdin) && atoi(msBuf) > 0)
+                holdMs = (ULONG)atoi(msBuf);
+            req.Flags = (USHORT)(extFlags | MK_KEY_FLAG_CLICK);
+            req.HoldMs = holdMs;
+        }
+        else if (action == 3)
+        {
+            req.Flags = (USHORT)(extFlags | MK_KEY_FLAG_MAKE);
+        }
+        else if (action == 4)
+        {
+            req.Flags = (USHORT)(extFlags | MK_KEY_FLAG_BREAK);
+        }
+        else if (action == 5)
+        {
+            req.Flags = (USHORT)(extFlags | MK_KEY_FLAG_CLICK);
+            req.ModifierMask = MK_KEY_MOD_LCTRL;
+        }
+
+        printf(" [*] Sending in 2 seconds (switch focus to Notepad/target window)...\n");
+        Sleep(2000);
+
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(hDevice, IOCTL_MK_SEND_KEY, &req, sizeof(req), nullptr, 0, &bytesReturned, nullptr);
+        if (ok)
+        {
+            LOG_OK("IOCTL_MK_SEND_KEY succeeded! (MakeCode=0x%02X Flags=0x%04X Mod=0x%02X HoldMs=%lu)",
+                   req.MakeCode, req.Flags, req.ModifierMask, req.HoldMs);
+        }
+        else
+        {
+            LOG_ERR("IOCTL_MK_SEND_KEY failed (GLE=%lu)", GetLastError());
+        }
+
+        if (!interactive)
+            break;
+    }
+
+    CloseHandle(hDevice);
+    return true;
+}
+
+typedef struct _TOPMOST_SEARCH_CTX
+{
+    wchar_t Keyword[128];
+    HWND    FoundHwnd;
+} TOPMOST_SEARCH_CTX;
+
+static BOOL CALLBACK EnumTopmostWindowProc(HWND hwnd, LPARAM lParam)
+{
+    TOPMOST_SEARCH_CTX *ctx = (TOPMOST_SEARCH_CTX *)lParam;
+    if (!IsWindowVisible(hwnd))
+        return TRUE;
+
+    wchar_t title[256] = {};
+    int len = GetWindowTextW(hwnd, title, _countof(title));
+    if (len <= 0)
+        return TRUE;
+
+    // 大小写不敏感子串匹配
+    size_t kwLen = wcslen(ctx->Keyword);
+    if (kwLen == 0 || (size_t)len < kwLen)
+        return TRUE;
+
+    for (size_t i = 0; i <= (size_t)len - kwLen; i++)
+    {
+        if (_wcsnicmp(&title[i], ctx->Keyword, kwLen) == 0)
+        {
+            ctx->FoundHwnd = hwnd;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static HWND FindNotepadOrByTitle(const char *keyword)
+{
+    if (!keyword || !*keyword)
+    {
+        HWND hNotepad = FindWindowW(L"Notepad", nullptr);
+        if (hNotepad && IsWindowVisible(hNotepad))
+            return hNotepad;
+
+        TOPMOST_SEARCH_CTX ctx = {};
+        wcscpy_s(ctx.Keyword, L"Notepad");
+        EnumWindows(EnumTopmostWindowProc, (LPARAM)&ctx);
+        if (ctx.FoundHwnd)
+            return ctx.FoundHwnd;
+
+        wcscpy_s(ctx.Keyword, L"记事本");
+        EnumWindows(EnumTopmostWindowProc, (LPARAM)&ctx);
+        return ctx.FoundHwnd;
+    }
+
+    if (strcmp(keyword, "0") == 0)
+        return GetConsoleWindow();
+
+    TOPMOST_SEARCH_CTX ctx = {};
+    MultiByteToWideChar(CP_ACP, 0, keyword, -1, ctx.Keyword, _countof(ctx.Keyword));
+    EnumWindows(EnumTopmostWindowProc, (LPARAM)&ctx);
+    return ctx.FoundHwnd;
+}
+
+static bool RunWindowTopmostTest(void)
+{
+    printf("\n=======================================================\n");
+    printf(" [Test] Notepad Topmost & Foreground Activation (IOCTL)\n");
+    printf("=======================================================\n");
+
+    // 确保当前控制台线程已初始化 Win32Thread（并加载 win32u/user32），满足驱动侧 PsGetCurrentThreadWin32Thread() 校验
+    IsGUIThread(TRUE);
+
+    DRV_BOOT_CONFIG_EX cfgEx = {};
+    cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
+    cfgEx.Base.TransportMode = 0;
+    cfgEx.Base.Port = 0;
+    uint64_t k1 = DEFAULT_TEST_SESSION_TOKEN;
+    uint64_t k2 = ~DEFAULT_TEST_SESSION_TOKEN;
+    memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
+    memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
+
+    HANDLE hDevice = OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                                                FILE_SHARE_READ | FILE_SHARE_WRITE, 10, 100, &cfgEx);
+    if (hDevice == INVALID_HANDLE_VALUE)
+    {
+        LOG_ERR("OpenDriverDeviceCompatible failed (GLE=%lu, verify driver is loaded)", GetLastError());
+        return false;
+    }
+    LOG_OK("Connected to driver device '%ls'.", MK_USER_DEVICE_NAME);
+
+    while (true)
+    {
+        printf("\n Enter window title keyword (Press Enter to auto-find Notepad, '0'=console, 'q'=quit): ");
+        fflush(stdout);
+
+        char inputBuf[128] = {};
+        if (!fgets(inputBuf, sizeof(inputBuf), stdin))
+            break;
+
+        char *p = inputBuf;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        char *end = p + strlen(p);
+        while (end > p && (*(end - 1) == '\r' || *(end - 1) == '\n' || *(end - 1) == ' ' || *(end - 1) == '\t'))
+            *(--end) = '\0';
+
+        if (_stricmp(p, "q") == 0 || _stricmp(p, "quit") == 0 || _stricmp(p, "exit") == 0)
+            break;
+
+        HWND targetHwnd = FindNotepadOrByTitle(p);
+        if (!targetHwnd || !IsWindow(targetHwnd))
+        {
+            LOG_WARN("Target window not found (keyword='%s'). Ensure Notepad is open.", *p ? p : "Notepad");
+            continue;
+        }
+
+        wchar_t title[256] = {};
+        GetWindowTextW(targetHwnd, title, _countof(title));
+        bool isCurTopmost = (GetWindowLongPtrW(targetHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        bool isCurFg = (GetForegroundWindow() == targetHwnd);
+
+        printf(" Target HWND=0x%p Title=\"%ls\" (Topmost=%s, Foreground=%s)\n",
+               (void *)targetHwnd, title, isCurTopmost ? "YES" : "NO", isCurFg ? "YES" : "NO");
+        printf(" Action: [1] Topmost+Foreground(Default)  [2] Topmost Only  [3] Unset Topmost  [4] Foreground Only: ");
+        fflush(stdout);
+
+        char actBuf[32] = {};
+        if (!fgets(actBuf, sizeof(actBuf), stdin))
+            break;
+        int action = atoi(actBuf);
+        if (action < 1 || action > 4)
+            action = 1;
+
+        MK_SET_WINDOW_TOPMOST_REQ req = {};
+        req.hWnd = static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(targetHwnd));
+
+        if (action == 1)
+            req.Flags = MK_WND_FLAG_TOPMOST | MK_WND_FLAG_FOREGROUND;
+        else if (action == 2)
+            req.Flags = MK_WND_FLAG_TOPMOST | MK_WND_FLAG_NOACTIVATE;
+        else if (action == 3)
+            req.Flags = MK_WND_FLAG_NOTOPMOST;
+        else
+            req.Flags = MK_WND_FLAG_FOREGROUND;
+
+        DWORD bytesReturned = 0;
+        BOOL ok = DeviceIoControl(hDevice, IOCTL_MK_SET_WINDOW_TOPMOST, &req, sizeof(req),
+                                  nullptr, 0, &bytesReturned, nullptr);
+        Sleep(50);
+
+        bool isNowTopmost = (GetWindowLongPtrW(targetHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        bool isNowFg = (GetForegroundWindow() == targetHwnd);
+
+        if (ok)
+        {
+            LOG_OK("IOCTL_MK_SET_WINDOW_TOPMOST succeeded! Verified Topmost=%s, Foreground=%s",
+                   isNowTopmost ? "YES" : "NO", isNowFg ? "YES" : "NO");
+        }
+        else
+        {
+            LOG_ERR("IOCTL_MK_SET_WINDOW_TOPMOST failed (GLE=%lu)", GetLastError());
+        }
+    }
+
+    CloseHandle(hDevice);
+    return true;
+}
+
 int wmain(int argc, wchar_t *argv[])
 {
     bool interactive = true;
@@ -521,6 +953,8 @@ int wmain(int argc, wchar_t *argv[])
 #endif
 
     bool menuUnload = false;
+    bool menuKeyTest = false;
+    bool menuTopmostTest = false;
 #if ENABLE_VT_FRAMEWORK
     if (interactive && !mkLoadModeExplicit && !vtCmd)
     {
@@ -529,7 +963,9 @@ int wmain(int argc, wchar_t *argv[])
         printf("     1. SCM Spoof Mode [Recommended] (Intel I225-V Miniport, No Device/Symlink)\n");
         printf("     2. VT Hypervisor Hidden Mode (Intel VT-x / AMD-SVM + Memory Hidden)\n");
         printf("     3. Unload Driver & Cleanup Services (Stop and remove i225v / Machenike services)\n");
-        printf(" Enter option [1-3] (Press Enter for default: 1. SCM Spoof Mode): ");
+        printf("     4. Keyboard Input IOCTL Test (Send driver-level key via IOCTL_MK_SEND_KEY)\n");
+        printf("     5. Notepad Topmost & Foreground Test (IOCTL_MK_SET_WINDOW_TOPMOST)\n");
+        printf(" Enter option [1-5] (Press Enter for default: 1. SCM Spoof Mode): ");
         fflush(stdout);
 
         char inputBuf[128] = {};
@@ -560,6 +996,14 @@ int wmain(int argc, wchar_t *argv[])
             {
                 menuUnload = true;
             }
+            else if (strcmp(p, "4") == 0 || _stricmp(p, "key") == 0)
+            {
+                menuKeyTest = true;
+            }
+            else if (strcmp(p, "5") == 0 || _stricmp(p, "topmost") == 0)
+            {
+                menuTopmostTest = true;
+            }
             else
             {
                 enableVt = false;
@@ -575,7 +1019,9 @@ int wmain(int argc, wchar_t *argv[])
         printf(" [?] Select Operation:\n");
         printf("     1. Install & Start Driver [Default] (Intel I225-V Miniport Mode)\n");
         printf("     2. Unload Driver & Cleanup (Stop and remove i225v service)\n");
-        printf(" Enter option [1-2] (Press Enter for default: 1. Install & Start): ");
+        printf("     3. Keyboard Input IOCTL Test (Send driver-level key via IOCTL_MK_SEND_KEY)\n");
+        printf("     4. Notepad Topmost & Foreground Test (IOCTL_MK_SET_WINDOW_TOPMOST)\n");
+        printf(" Enter option [1-4] (Press Enter for default: 1. Install & Start): ");
         fflush(stdout);
 
         char inputBuf[128] = {};
@@ -594,9 +1040,27 @@ int wmain(int argc, wchar_t *argv[])
             {
                 menuUnload = true;
             }
+            else if (strcmp(p, "3") == 0 || _stricmp(p, "key") == 0)
+            {
+                menuKeyTest = true;
+            }
+            else if (strcmp(p, "4") == 0 || _stricmp(p, "topmost") == 0)
+            {
+                menuTopmostTest = true;
+            }
         }
     }
 #endif
+    if (menuTopmostTest)
+    {
+        bool const ok = RunWindowTopmostTest();
+        return ok ? 0 : 1;
+    }
+    if (menuKeyTest)
+    {
+        bool const ok = RunKeyboardInputTest(interactive);
+        return ok ? 0 : 1;
+    }
     if (menuUnload)
     {
         LOG_INFO("Unload driver selected: stopping driver services (i225v / Machenike)...");

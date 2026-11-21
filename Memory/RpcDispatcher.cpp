@@ -36,12 +36,9 @@ typedef NTSTATUS(NTAPI *PFN_RtlDecompressBuffer)(_In_ USHORT CompressionFormatAn
 
 typedef struct _LEECHRPC_COMPRESS_SLOT
 {
-    FAST_MUTEX Lock;
+    volatile LONG BusyLock;
     PVOID pbWorkspace;
-    PUCHAR pbCompBuffer; // 0x110000 常驻缓冲：低区压缩输出，高区承载确定性热帧记忆化缓存
-    ULONG64 qwSeenHash;
-    ULONG cbMemoRaw;
-    ULONG cbMemoComp;
+    PUCHAR pbCompBuffer; // 0x110000 常驻压缩输出缓冲
 } LEECHRPC_COMPRESS_SLOT, *PLEECHRPC_COMPRESS_SLOT;
 
 typedef struct _LEECHRPC_COMPRESS_CONTEXT
@@ -338,15 +335,9 @@ static BOOLEAN LeechRPC_CompressInit(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
     g_CompressCtx.cbWorkspace = cbWorkSpace;
     for (ULONG i = 0; i < LEECHRPC_COMPRESS_MAXTHREADS; i++)
     {
-        g_CompressCtx.Slots[i].Lock.Count = 1;
-        g_CompressCtx.Slots[i].Lock.Owner = NULL;
-        g_CompressCtx.Slots[i].Lock.Contention = 0;
-        if (UserVar->Func.KeInitializeEvent)
-        {
-            UserVar->Func.KeInitializeEvent(&g_CompressCtx.Slots[i].Lock.Event, SynchronizationEvent, FALSE);
-        }
+        g_CompressCtx.Slots[i].BusyLock = 0;
         g_CompressCtx.Slots[i].pbWorkspace = ExAllocatePoolWithTag(NonPagedPoolNx, cbWorkSpace, LC_POOL_TAG);
-        g_CompressCtx.Slots[i].pbCompBuffer = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, 0x1B0000, LC_POOL_TAG);
+        g_CompressCtx.Slots[i].pbCompBuffer = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, 0x110000, LC_POOL_TAG);
         if (!g_CompressCtx.Slots[i].pbWorkspace || !g_CompressCtx.Slots[i].pbCompBuffer)
         {
             DBG("[-] LeechRPC_CompressInit: Failed to allocate workspace or buffer [%u]", i);
@@ -364,7 +355,7 @@ static BOOLEAN LeechRPC_CompressInit(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
 
 static VOID LeechRPC_CompressMsg(_Inout_ PLEECHRPC_MSG_BIN pMsg, _In_ BOOLEAN fCompressDisable)
 {
-    if (!g_CompressCtx.fValid || !pMsg || pMsg->cb < 0x1000 || fCompressDisable)
+    if (!g_CompressCtx.fValid || !pMsg || pMsg->cb < 0x4000 || fCompressDisable)
     {
         return;
     }
@@ -375,96 +366,61 @@ static VOID LeechRPC_CompressMsg(_Inout_ PLEECHRPC_MSG_BIN pMsg, _In_ BOOLEAN fC
         return;
     }
 
-    // ★★★ 4 路自适应确定性热帧压缩记忆化 (4-Way Deterministic Compression Memoization) ★★★
-    // 对 <= 256KB (0x40000) 的散列响应，按首项物理地址与载荷长度哈希路由至固定槽位，
-    // 在 LcReadScatter 真实读完物理页后进行 100% 全字节精确比对 (RtlCompareMemory)，
-    // 若物理页内容分毫不差则直接复用确定性 XPRESS 输出，免除单核 ~30µs 重复 LZ77 哈希构建开销！
-    if (pMsg->cb <= 0x88000)
+    // 多通道无阻塞抢占独占压缩槽位，杜绝跨核/多连接共享压缩缓冲产生竞态数据串扰
+    ULONG baseIdx = (ULONG)InterlockedIncrement(&g_CompressCtx.iCompress);
+    PLEECHRPC_COMPRESS_SLOT pSlot = NULL;
+    for (ULONG probe = 0; probe < LEECHRPC_COMPRESS_MAXTHREADS; probe++)
     {
-        ULONG64 qwFirstWord = *(PULONG64)(pMsg->pb + 8); // MEM_SCATTER.qwA
-        ULONG64 addrHash = qwFirstWord ^ ((ULONG64)pMsg->qwData[0] * 0x9E3779B97F4A7C15ULL) ^ pMsg->cb;
-        ULONG slotIdx = (ULONG)((addrHash ^ (addrHash >> 12) ^ (addrHash >> 24)) & (LEECHRPC_COMPRESS_MAXTHREADS - 1));
-        PLEECHRPC_COMPRESS_SLOT pSlot = &g_CompressCtx.Slots[slotIdx];
-        if (!pSlot->pbCompBuffer || !pSlot->pbWorkspace)
+        ULONG idx = (baseIdx + probe) & (LEECHRPC_COMPRESS_MAXTHREADS - 1);
+        if (_InterlockedCompareExchange(&g_CompressCtx.Slots[idx].BusyLock, 1, 0) == 0)
         {
-            return;
+            pSlot = &g_CompressCtx.Slots[idx];
+            break;
+        }
+    }
+    if (!pSlot)
+    {
+        return;
+    }
+
+    if (pSlot->pbCompBuffer && pSlot->pbWorkspace)
+    {
+        BOOLEAN fSkipFullCompress = FALSE;
+        // 中大包 (>= 16KB) 高熵快速采样：跳过包头偏移探测 4KB 数据页，若不可压缩 (<15% 压缩率) 立即跳过整包压缩，避免高熵散射页浪费双端 CPU
+        if (pMsg->cb >= 0x4000)
+        {
+            ULONG sampleLen = 0x1000;
+            ULONG sampleOff = (pMsg->cb >= 0x8000) ? 0x2000 : 0x1000;
+            ULONG cbSampleComp = 0;
+            NTSTATUS ntSample = g_CompressCtx.pfnRtlCompressBuffer(
+                COMPRESSION_FORMAT_XPRESS | COMPRESSION_ENGINE_STANDARD,
+                pMsg->pb + sampleOff, sampleLen,
+                pSlot->pbCompBuffer, sampleLen, 4096, &cbSampleComp, pSlot->pbWorkspace);
+            if (ntSample != 0x00000117L && (!NT_SUCCESS(ntSample) || cbSampleComp >= (sampleLen - (sampleLen * 15 / 100))))
+            {
+                fSkipFullCompress = TRUE;
+            }
         }
 
-        PUCHAR pbMemoRaw = pSlot->pbCompBuffer + 0x90000;
-        PUCHAR pbMemoComp = pSlot->pbCompBuffer + 0x120000;
-
-        if (pSlot->qwSeenHash == addrHash)
+        if (!fSkipFullCompress)
         {
-            if (pSlot->cbMemoRaw == pMsg->cb && pSlot->cbMemoComp > 0 &&
-                *(PULONG64)pMsg->pb == *(PULONG64)pbMemoRaw &&
-                *(PULONG64)(pMsg->pb + pMsg->cb - 8) == *(PULONG64)(pbMemoRaw + pMsg->cb - 8) &&
-                SafeCompareMemory(pMsg->pb, pbMemoRaw, pMsg->cb) == pMsg->cb)
-            {
-                ULONG cbCompCached = pSlot->cbMemoComp;
-                RtlCopyMemory(pMsg->pb, pbMemoComp, cbCompCached);
-                pMsg->cbDecompress = pSlot->cbMemoRaw;
-                pMsg->cb = cbCompCached;
-                pMsg->cbMsg = sizeof(LEECHRPC_MSG_BIN) + cbCompCached;
-                pMsg->flags &= ~LEECHRPC_FLAG_NOCOMPRESS;
-                return;
-            }
-
             ULONG cbCompActual = 0;
             NTSTATUS nt = g_CompressCtx.pfnRtlCompressBuffer(COMPRESSION_FORMAT_XPRESS | COMPRESSION_ENGINE_STANDARD, pMsg->pb, pMsg->cb,
-                                                             pbMemoComp, pMsg->cb, 4096, &cbCompActual, pSlot->pbWorkspace);
+                                                             pSlot->pbCompBuffer, pMsg->cb, 4096, &cbCompActual, pSlot->pbWorkspace);
+
+            // 状态 0x00000117L 为 STATUS_BUFFER_ALL_ZEROS (全零缓冲区被高效压缩)
             if ((NT_SUCCESS(nt) || nt == 0x00000117L) && (cbCompActual > 0) && (cbCompActual < pMsg->cb))
             {
-                ULONG cbOrig = pMsg->cb;
-                RtlCopyMemory(pbMemoRaw, pMsg->pb, cbOrig);
-                RtlCopyMemory(pMsg->pb, pbMemoComp, cbCompActual);
-                pSlot->cbMemoRaw = cbOrig;
-                pSlot->cbMemoComp = cbCompActual;
-                pMsg->cbDecompress = cbOrig;
+                RtlCopyMemory(pMsg->pb, pSlot->pbCompBuffer, cbCompActual);
+                pMsg->cbDecompress = pMsg->cb;
                 pMsg->cb = cbCompActual;
                 pMsg->cbMsg = sizeof(LEECHRPC_MSG_BIN) + cbCompActual;
                 pMsg->flags &= ~LEECHRPC_FLAG_NOCOMPRESS;
             }
-            return;
         }
-
-        pSlot->qwSeenHash = addrHash;
-        pSlot->cbMemoRaw = 0;
-        pSlot->cbMemoComp = 0;
-
-        ULONG cbCompActual = 0;
-        NTSTATUS nt = g_CompressCtx.pfnRtlCompressBuffer(COMPRESSION_FORMAT_XPRESS | COMPRESSION_ENGINE_STANDARD, pMsg->pb, pMsg->cb,
-                                                         pSlot->pbCompBuffer, pMsg->cb, 4096, &cbCompActual, pSlot->pbWorkspace);
-        if ((NT_SUCCESS(nt) || nt == 0x00000117L) && (cbCompActual > 0) && (cbCompActual < pMsg->cb))
-        {
-            RtlCopyMemory(pMsg->pb, pSlot->pbCompBuffer, cbCompActual);
-            pMsg->cbDecompress = pMsg->cb;
-            pMsg->cb = cbCompActual;
-            pMsg->cbMsg = sizeof(LEECHRPC_MSG_BIN) + cbCompActual;
-            pMsg->flags &= ~LEECHRPC_FLAG_NOCOMPRESS;
-        }
-        return;
     }
 
-    ULONG slotIdx = (ULONG)(InterlockedIncrement(&g_CompressCtx.iCompress) & (LEECHRPC_COMPRESS_MAXTHREADS - 1));
-    PLEECHRPC_COMPRESS_SLOT pSlot = &g_CompressCtx.Slots[slotIdx];
-    if (!pSlot->pbCompBuffer || !pSlot->pbWorkspace)
-    {
-        return;
-    }
-
-    ULONG cbCompActual = 0;
-    NTSTATUS nt = g_CompressCtx.pfnRtlCompressBuffer(COMPRESSION_FORMAT_XPRESS | COMPRESSION_ENGINE_STANDARD, pMsg->pb, pMsg->cb,
-                                                     pSlot->pbCompBuffer, pMsg->cb, 4096, &cbCompActual, pSlot->pbWorkspace);
-
-    // 状态 0x00000117L 为 STATUS_BUFFER_ALL_ZEROS (全零缓冲区被高效压缩)
-    if ((NT_SUCCESS(nt) || nt == 0x00000117L) && (cbCompActual > 0) && (cbCompActual < pMsg->cb))
-    {
-        RtlCopyMemory(pMsg->pb, pSlot->pbCompBuffer, cbCompActual);
-        pMsg->cbDecompress = pMsg->cb;
-        pMsg->cb = cbCompActual;
-        pMsg->cbMsg = sizeof(LEECHRPC_MSG_BIN) + cbCompActual;
-        pMsg->flags &= ~LEECHRPC_FLAG_NOCOMPRESS;
-    }
+    _InterlockedExchange(&pSlot->BusyLock, 0);
 }
 
 static BOOLEAN LeechRPC_DecompressMsg(_In_ PLEECHRPC_MSG_BIN pMsgIn, _Out_ PLEECHRPC_MSG_BIN *ppMsgOut)
@@ -919,7 +875,7 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
 
         PLC_CONTEXT ctxLC = (PLC_CONTEXT)hLC;
         BOOLEAN fDisableComp = fCompressDisable || (ctxLC && ctxLC->Config.fRemoteDisableCompress);
-        if (!fDisableComp && pRspBin->cb >= 0x1000)
+        if (!fDisableComp && pRspBin->cb >= 0x4000)
         {
             ULONG64 tComp0 = MK_PERF_RDTSC();
             LeechRPC_CompressMsg(pRspBin, FALSE);
@@ -1072,7 +1028,7 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
     // ★★★ 对齐 R3 服务端：针对 >= 0x1000 (4KB) 的响应启用无锁 XPRESS 压缩 ★★★
     PLC_CONTEXT ctxLC = (PLC_CONTEXT)hLC;
     BOOLEAN fDisableComp = fCompressDisable || (ctxLC && ctxLC->Config.fRemoteDisableCompress);
-    if (!fDisableComp && pRspBin->cb >= 0x1000)
+    if (!fDisableComp && pRspBin->cb >= 0x4000)
     {
         ULONG64 tComp0 = MK_PERF_RDTSC();
         LeechRPC_CompressMsg(pRspBin, FALSE);

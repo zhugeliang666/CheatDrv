@@ -596,7 +596,7 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
                 DBG("[-] DispatchCreate: Dynamic token mismatch for PID=%u, Token=0x%08X", CurrentProcessId,
                     CurrentToken);
 
-                ExceptionReporter::Report("DriverCore::DispatchCreate", STATUS_ACCESS_DENIED, "Dynamic token mismatch");
+                // DrvSecurity::ValidateToken 已上报鉴权根因，上层仅返回拒绝状态，避免级联二报。
                 status = STATUS_ACCESS_DENIED;
             }
             else
@@ -656,7 +656,8 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     if (NT_SUCCESS(status))
     {
         StartBackgroundEngines(g_pPersistentModuleListAnchor, UserVar);
-        // 握手激活完成：在返回 STATUS_SUCCESS 之前删除符号链接与设备对象，消除内核常驻暴露面
+#if !(NO_AUTH || ENABLE_NO_AUTH)
+        // 握手激活完成：正式认证模式下在返回 STATUS_SUCCESS 之前删除符号链接与设备对象，消除内核常驻暴露面
         if (g_SymbolicLinkCreated)
         {
             if (UserVar->Func.IoDeleteSymbolicLink)
@@ -675,6 +676,9 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
             }
             DBG("[+] Normal Driver Load: Device and symlink deleted before returning STATUS_SUCCESS (Stealth - Zero Device Residue)");
         }
+#else
+        DBG("[*] Normal Driver Load: NoAuth enabled - keeping device and symlink after activation");
+#endif
     }
     pIrp->IoStatus.Status = status;
     pIrp->IoStatus.Information = 0;

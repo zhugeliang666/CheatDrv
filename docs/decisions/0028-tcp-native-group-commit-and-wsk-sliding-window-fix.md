@@ -1,7 +1,7 @@
 # ADR-0028: TCP 传输层原生 WinSock2 组提交重构、WSK 滑动窗口尾部枯竭根治与常驻 IRP 超时重用
 
-- **状态**: 已采纳
-- **日期**: 2026-10-16
+- **状态**: 已采纳 (2026-11-14 方案 A 重构：彻底废除客户端 `MicroSets` 微缓存与 Piggyback，加固同波次合批与驱动端压缩槽独占锁)
+- **日期**: 2026-10-16 (更新于 2026-11-14)
 - **上下文与痛点**:
   在 TCP (`nng://`) 传输模式下，运行多线程高频物理/虚拟内存读取（如 `DeltaForceVMMInterface.exe` 8 线程并发散列读）时，偶发出现线程帧数骤降 2~3 倍的周期性抖动。经全栈深度排查，定位出三大核心瓶颈：
   1. **驱动端 `FastRecvBuf` 双指针滑动窗口尾部空间枯竭与常驻 IRP 旁路风暴 (`wsk_server.c`)**：
@@ -34,5 +34,28 @@
 
 - **已知约束与避坑**:
   - 常驻 IRP 在带超时等待触发 `STATUS_TIMEOUT` 后，**严禁**不经 `IoCancelIrp` + `KeWaitForSingleObject(..., NULL)` 同步回收就进入下一轮 `IoReuseIrp`，否则底层异步完成时必引发 BugCheck 蓝屏；
-  - 严禁仅依赖瞬时 `cActiveThreads` 判断微缓存与波次聚拢目标水位（微缓存命中在 0.2µs 内返回会导致瞬时在途计数跌至 1），必须通过线程 ID 活跃时间窗 (`ScatterCombine_RecordThreadActivity`) 统计真实并发线程数；
+  - 严禁仅依赖瞬时 `cActiveThreads` 判断波次聚拢目标水位，必须通过线程 ID 活跃时间窗 (`ScatterCombine_RecordThreadActivity`) 统计真实并发线程数；
   - 保持 `LeechRPC_NngThreadCleanup()` 空桩函数导出以兼容 `DllMain` (`DLL_THREAD_DETACH`) 既有调用链。
+
+- **2026-11-14 架构纠偏：废除客户端 `MicroSets` 页微缓存与驱动端热帧压缩记忆化 (方案 A)**:
+  - **根因**：长时运行后读内存返回旧缓存数据由以下四处叠加引起：
+    1. `leechrpcclient.c` 中的 `SCATTER_MICRO_SET` (`MicroSets[128]`) 在长达 ~600ms (`SCATTER_MICRO_TTL_TSC = 1.8e9`) 内拦截上层实时读请求直接返回旧页数据，无视 `VMMDLL_FLAG_NOCACHE` 语义；
+    2. `cPeakThreads` 超时或回落至单线程时仅修改局部变量 `peakNow` 未写回全局，导致一旦出现过多线程并发峰值便永久锁定在慢路径写入缓存的状态；
+    3. `Piggyback` 热页捎带预刷新在发送 RPC 前提前将 `cReused` 重置为 1，使热页在后台被持续续期；
+    4. `LeechRPC_ReadScatter_CombineNng` 中 `bSameBatch` 仅校验 `ppMEMs[0]->qwA`，导致第 0 页相同但后续页不同的批量请求跳过 `SCATTER_COMBINE_MAX_VALID_MEMS (128)` 限制并截断丢页；同时驱动端 `RpcDispatcher.cpp` 中 `LeechRPC_CompressMsg` 存在无锁热帧压缩记忆化缓冲共享竞态。
+  - **修复**：
+    1. **彻底移除客户端跨请求微缓存**：删除 `SCATTER_MICRO_SET`、`MicroSets`、`ScatterMicro_*` 及 Piggyback 逻辑，底层 `leechcore` 不再跨请求缓存物理页（缓存职责完全回归上层 `vmm.dll`）；
+    2. **保留并加固同波次实时合批去重**：`LeechRPC_ReadScatter_CombineNng` 中 `bSameBatch` 改为遍历比对全部 `0..cMEMs-1` 的 `qwA` 与 `cb`；超时回落时同步通过 `InterlockedExchange` 更新全局 `cPeakThreads`；
+    3. **加固驱动端压缩槽**：废除 `LeechRPC_CompressMsg` 的热帧记忆化缓存 (`pbMemoRaw` / `pbMemoComp`)，在 `LEECHRPC_COMPRESS_SLOT` 引入 `BusyLock` 原子占用锁保护实时 XPRESS 压缩。
+
+- **2026-11-14 二次深度加固：消除 Nonce 短路 ABA 串包、超时退栈竞态与合并缓冲踩踏 (方案 B)**:
+  - **根因**：
+    1. 首轮仅以 `releaseDllNoObfus|x64` 子工程配置编译，`front_loader_ui` 等实际运行目录仍驻留带旧 `MicroSets` 的 `releaseDll|x64` (ClangCL) 副本；
+    2. `leechnng.c` 接收匹配条件 `(s->qwNonce == qwRspNonce || (dwRspReqId & 0x80000000U))` 因发包恒置高位 `0x80000000U` 而恒真短路，超时复用槽位后迟到旧帧合法解密冒充新包；
+    3. `leechnng.c` / `leechusb_client.c` / `leechrpcclient.c` Follower 等待超时退出未与 `QueueLock` / `RecvLock` 同步，存在 `pbCallerBuf` / `ppMEMs` 悬垂写入与计数泄漏；
+    4. `LeechRPC_ReadScatter_CombineNng` 在 `bEarlyHandoff` 多波次并发下无锁轮转 4 槽静态缓冲导致覆盖污染，且失败时静默 `return TRUE` 阻断 `LeechRPC_ReadScatter_Impl` 单发兜底。
+  - **修复**：
+    1. `leechnng.c` 彻底移除 `|| (dwRspReqId & 0x80000000U)` 短路，强制 64 位 `qwNonce` 严格匹配；
+    2. `leechnng.c` 与 `leechusb_client.c` Follower 超时退出时通过 `QueueLock`/`RecvLock` 同步清零 `pbCallerBuf` 与 `qwNonce` 并正确回收状态/计数；
+    3. `leechrpcclient.c` 将合并缓冲扩展为带 `fBufInUse[8]` CAS 独占锁的 8 槽池（满载动态堆兜底），构建与回填 `ppMEMs` 通过 `slotReqStart[]` 与 `QueueLock` 防悬垂对齐，失败时正确返回 `FALSE` 触发单发重试；
+    4. 以 `LeechServer.sln` (`releaseDll|x64` ClangCL) 重新编译并全量覆盖 `front_loader_ui`、`leech_vmm`、`MainDrv\bin`、`ConsoleApplication3`、`DeltaForceVMMInterface` 等 14 处运行副本（SHA-256 全部一致）。

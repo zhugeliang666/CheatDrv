@@ -12,9 +12,16 @@ static NTSTATUS WskSyncCompletionRoutine(_In_ PDEVICE_OBJECT Reserved, _In_ PIRP
     UNREFERENCED_PARAMETER(Reserved);
     UNREFERENCED_PARAMETER(Irp);
     PWSK_SYNC_CONTEXT pSync = (PWSK_SYNC_CONTEXT)Context;
-    if (pSync && pSync->UserVar && pSync->pEvent)
+    if (pSync)
     {
-        pSync->UserVar->Func.KeSetEvent(pSync->pEvent, IO_NO_INCREMENT, FALSE);
+        MACHENIKE_KERNEL_INTERFACE *UserVar = pSync->UserVar;
+        PKEVENT pEvent = pSync->pEvent;
+        if (UserVar && pEvent && UserVar->Func.KeSetEvent)
+        {
+            UserVar->Func.KeSetEvent(pEvent, IO_NETWORK_INCREMENT, FALSE);
+        }
+        // Release 语义：必须在 KeSetEvent 之后最后置位，确保等待方自旋退出销毁栈帧前完成例程不再访问 pSync
+        InterlockedExchange(&pSync->Completed, 1);
     }
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -27,6 +34,7 @@ static PIRP WskAllocateSyncIrp(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _Out_ P
     }
     pSync->UserVar = UserVar;
     pSync->pEvent = &pSync->LocalEvent;
+    pSync->Completed = 0;
     UserVar->Func.KeInitializeEvent(&pSync->LocalEvent, SynchronizationEvent, FALSE);
     PIRP Irp = UserVar->Func.IoAllocateIrp(4, FALSE);
     if (!Irp)
@@ -43,6 +51,10 @@ static NTSTATUS WskWaitForIrp(_In_opt_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_
     if (Status == STATUS_PENDING && UserVar && pSync && pSync->pEvent)
     {
         UserVar->Func.KeWaitForSingleObject(pSync->pEvent, Executive, KernelMode, FALSE, NULL);
+        while (InterlockedCompareExchange(&pSync->Completed, 0, 0) == 0)
+        {
+            YieldProcessor();
+        }
         Status = Irp->IoStatus.Status;
     }
     if (pInformation)
@@ -65,6 +77,7 @@ static PIRP WskPreparePersistentIrp(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _I
     }
     pSync->UserVar = UserVar;
     pSync->pEvent = pEvent;
+    pSync->Completed = 0;
     if (UserVar->Func.KeClearEvent)
     {
         UserVar->Func.KeClearEvent(pEvent);
@@ -304,31 +317,64 @@ static NTSTATUS WskSyncReceiveTimed(_In_ PMK_WSK_CLIENT pClient, _In_ PWSK_SOCKE
 
     if (Status == STATUS_PENDING && UserVar && Sync.pEvent)
     {
-        NTSTATUS WaitStatus = UserVar->Func.KeWaitForSingleObject(Sync.pEvent, Executive, KernelMode, FALSE, pTimeout);
-        if (pTimeout && WaitStatus == STATUS_TIMEOUT)
+        BOOLEAN fSpunComplete = FALSE;
+        ULONG64 nowTsc = MK_PERF_RDTSC();
+        if (pClient->LastActiveTsc != 0 && (nowTsc - pClient->LastActiveTsc) < 30000000ULL)
         {
-            // 超时取消探测 IRP 并等待完成例程退出（确保常驻 IRP 完全回收所有权后再复用）
-            UserVar->Func.IoCancelIrp(Irp);
-            UserVar->Func.KeWaitForSingleObject(Sync.pEvent, Executive, KernelMode, FALSE, NULL);
-            // 防御性校验：若取消瞬间底层恰好接收完成，则保留成功状态与接收长度，杜绝数据静默丢失
-            if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information > 0)
+            // 活跃突发窗口 (~10ms) 内执行有界短自旋 (~20us)，命中则绕过内核睡眠与调度器上下文切换
+            ULONG64 spinDeadline = nowTsc + 60000ULL;
+            while (MK_PERF_RDTSC() < spinDeadline)
             {
-                Status = STATUS_SUCCESS;
+                if (InterlockedCompareExchange(&Sync.Completed, 0, 0) != 0)
+                {
+                    fSpunComplete = TRUE;
+                    break;
+                }
+                YieldProcessor();
             }
-            else
-            {
-                Status = STATUS_TIMEOUT;
-            }
+        }
+
+        if (fSpunComplete)
+        {
+            Status = Irp->IoStatus.Status;
         }
         else
         {
-            Status = Irp->IoStatus.Status;
+            NTSTATUS WaitStatus = UserVar->Func.KeWaitForSingleObject(Sync.pEvent, Executive, KernelMode, FALSE, pTimeout);
+            if (pTimeout && WaitStatus == STATUS_TIMEOUT)
+            {
+                // 超时取消探测 IRP 并等待完成例程退出（确保常驻 IRP 完全回收所有权后再复用）
+                UserVar->Func.IoCancelIrp(Irp);
+                UserVar->Func.KeWaitForSingleObject(Sync.pEvent, Executive, KernelMode, FALSE, NULL);
+                // 防御性校验：若取消瞬间底层恰好接收完成，则保留成功状态与接收长度，杜绝数据静默丢失
+                if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information > 0)
+                {
+                    Status = STATUS_SUCCESS;
+                }
+                else
+                {
+                    Status = STATUS_TIMEOUT;
+                }
+            }
+            else
+            {
+                Status = Irp->IoStatus.Status;
+            }
+            // 等待完成例程写完 Completed，彻底杜绝栈变量 Sync 销毁竞态
+            while (InterlockedCompareExchange(&Sync.Completed, 0, 0) == 0)
+            {
+                YieldProcessor();
+            }
         }
     }
 
     if (NT_SUCCESS(Status))
     {
         *pBytesReceived = (ULONG)Irp->IoStatus.Information;
+        if (*pBytesReceived > 0)
+        {
+            pClient->LastActiveTsc = MK_PERF_RDTSC();
+        }
     }
 
     if (!fPersistentIrp && UserVar && Irp)
@@ -426,6 +472,7 @@ static __forceinline NTSTATUS WskAsyncSendSlot(_In_ PMK_WSK_CLIENT pClient, _In_
     PWSK_SYNC_CONTEXT pSync = &pClient->SendSync[SlotIdx];
     pSync->UserVar = UserVar;
     pSync->pEvent = pEvent;
+    pSync->Completed = 0;
     if (UserVar->Func.KeClearEvent)
     {
         UserVar->Func.KeClearEvent(pEvent);
@@ -527,18 +574,27 @@ static VOID WskNngFastCrypt(_Inout_updates_bytes_(cbData) PUCHAR pbData, _In_ UL
     }
 #endif
     /* 去分支化抗 Patch: 即使 cryptBase 为 0 亦无条件执行异或变换，未合法鉴权将导致全链路数据错乱并静默瘫痪 */
+    /* 纯整数 4 路展开 64 位 XOR（零 FPU/XMM 状态依赖，充分释放 CPU 乱序执行吞吐） */
     ULONG64 key = cryptBase ^ qwNonce;
     PULONG64 pQ = (PULONG64)pbData;
-    ULONG cQ = cbData / 8;
-    for (ULONG i = 0; i < cQ; i++)
+    ULONG cQ = cbData >> 3;
+    ULONG i = 0;
+    for (; i + 4 <= cQ; i += 4)
+    {
+        pQ[i + 0] ^= key;
+        pQ[i + 1] ^= key;
+        pQ[i + 2] ^= key;
+        pQ[i + 3] ^= key;
+    }
+    for (; i < cQ; i++)
     {
         pQ[i] ^= key;
     }
     PUCHAR pB = (PUCHAR)&pQ[cQ];
-    ULONG cB = cbData % 8;
-    for (ULONG i = 0; i < cB; i++)
+    ULONG cB = cbData & 7;
+    for (ULONG j = 0; j < cB; j++)
     {
-        pB[i] ^= (UCHAR)(key >> (i * 8));
+        pB[j] ^= (UCHAR)(key >> (j * 8));
     }
 }
 
@@ -598,6 +654,7 @@ static VOID WskProcessClientSession(_In_ PMK_WSK_CLIENT pClient)
     pClient->ActiveSendIdx = 0;
     pClient->cbRecvHead = 0;
     pClient->cbRecvTail = 0;
+    pClient->LastActiveTsc = 0;
     pClient->Cached_hLC = NULL;
     pClient->Cached_dwRpcClientID = 0;
     for (ULONG i = 0; i < MK_WSK_SEND_PIPELINE_SLOTS; i++)
@@ -1259,6 +1316,11 @@ static VOID WskServerThread(_In_ PVOID Context)
 
     Server->InitStatus = STATUS_SUCCESS;
     UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);
+
+    if (UserVar->Func.KeSetPriorityThread)
+    {
+        UserVar->Func.KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    }
 
     DBG("WskServerThread: Permanent server thread running (System PID=%u)",
         UserVar->Func.PsGetCurrentProcessId ? HandleToULong(UserVar->Func.PsGetCurrentProcessId()) : 4);
