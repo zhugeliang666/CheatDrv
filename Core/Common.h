@@ -98,7 +98,7 @@
 //     1 = 开启 VMP 加密（在关键鉴权、Token 解析/验证、状态不变量以及安全巡检调度函数挂载 VMProtectBeginUltra）
 //     0 = 彻底关闭 VMP 加密（宏展开为空操作，零外部符号导入，方便快速调试与反汇编对照）
 #ifndef ENABLE_VMP_PROTECTION
-#define ENABLE_VMP_PROTECTION 0
+#define ENABLE_VMP_PROTECTION 1
 #endif
 #ifndef MK_ENABLE_VMP_PROTECTION
 #define MK_ENABLE_VMP_PROTECTION ENABLE_VMP_PROTECTION
@@ -177,7 +177,7 @@
 //    1 = 开启免认证模式 (跳过应用层 Token 验证、放行设备打开与协议交互、不粉碎/不删除 host_loader，便于单机开发调试)
 //    0 = 正式安全发布模式 (严格执行 Token 防伪验证并精准异步粉碎 host_loader)
 #ifndef NO_AUTH
-#define NO_AUTH 0
+#define NO_AUTH 1
 #endif
 
 #ifndef ENABLE_NO_AUTH

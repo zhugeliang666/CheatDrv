@@ -953,6 +953,11 @@ static NDIS_STATUS EthProtocolBindAdapterEx(
         {
             DBG("[x] EthServer: DirectMiniport attach FAILED on %wZ: 0x%08X -> close + fail bind",
                 BindParameters->AdapterName, DmStatus);
+            ExceptionReporter::ReportFormat("EthProtocolBindAdapterEx_DmAttach", DmStatus,
+                                            "MkDm_AttachBinding failed (MAC=%02X:%02X:%02X:%02X:%02X:%02X, status=0x%08X)",
+                                            pBinding->LocalMac[0], pBinding->LocalMac[1], pBinding->LocalMac[2],
+                                            pBinding->LocalMac[3], pBinding->LocalMac[4], pBinding->LocalMac[5],
+                                            DmStatus);
 
             pBinding->fActive = FALSE;
             KeClearEvent(&pBinding->CloseCompleteEvent);

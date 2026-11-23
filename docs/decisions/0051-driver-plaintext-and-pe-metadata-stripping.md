@@ -24,6 +24,7 @@
 2. **统一 `BuildKernelAuthKey` 与预异或密文常量 (`Core/DriverCore.cpp`)**：
    - 将 3 处重复的 `dynAuthKey` 构建收敛为单一内联函数 `BuildKernelAuthKey`，源码仅存预异或密文 `0x27EE39CF3BD830E1ULL` / `0xD330E13DDE20EB23ULL`，运行期单次异或还原。
    - 对 `InitHeadlessCanary` 写入的 `DRV_WSK_CANARY_MAGIC` 采用编译期常量折叠密文 + 运行期 `volatile` 掩码还原。
-3. **PE 元数据剥离 (`Machenike.vcxproj`)**：
+3. **PE 元数据剥离与 `.vm` 节区收敛 (`Machenike.vcxproj`, `Security/Utils.cpp`)**：
    - 驱动入口仅通过 `<EntryPointSymbol>DriverEntry</EntryPointSymbol>` 声明，移除 `/EXPORT:DriverEntry` 彻底消除 `.edata` 节区。
    - 显式设置 `<GenerateDebugInformation>false</GenerateDebugInformation>` 移除 Debug Directory 与 PDB 文件名明文。
+   - 在 `ReleaseLLVM|x64` 链接器追加 `/MERGE:.vm=.text` 彻底消除独立的 `.vm` 特征节区；全局编译器追加零 `alloca` 风险的 `-mllvm --sub` 打散未混淆模块指令流；在 [Utils.cpp](file:///E:/Project/Drv/MainDrv/Security/Utils.cpp#L111-L115) 提取 `GetHashMultiplier()` 以 `volatile` 异或遮蔽 `0x1003F` 乘子。

@@ -108,9 +108,16 @@ BOOLEAN Utils::GetModuleExport(IN ULONG_PTR BaseAddress, IN ULONG U32FunctionNam
     return FALSE;
 }
 
+static FORCEINLINE ULONG GetHashMultiplier()
+{
+    volatile ULONG mask = 0x55AA55AAU;
+    return mask ^ 0x55AB5595U;
+}
+
 ULONG Utils::HashStringA(IN CONST PCHAR s, IN SIZE_T Length, IN BOOLEAN bIgnoreCase)
 {
     ULONG Result = 0;
+    const ULONG hashMul = GetHashMultiplier();
     if (s && Length)
     {
         if (Length > 2048)
@@ -124,7 +131,7 @@ ULONG Utils::HashStringA(IN CONST PCHAR s, IN SIZE_T Length, IN BOOLEAN bIgnoreC
             {
                 break;
             }
-            Result *= 0x1003f;
+            Result *= hashMul;
             if (bIgnoreCase && c >= 'A' && c <= 'Z')
             {
                 Result += 'a' + c - 'A';
@@ -141,6 +148,7 @@ ULONG Utils::HashStringA(IN CONST PCHAR s, IN SIZE_T Length, IN BOOLEAN bIgnoreC
 ULONG Utils::HashStringW(IN CONST PWCHAR s, IN SIZE_T Length, IN BOOLEAN bIgnoreCase)
 {
     ULONG Result = 0;
+    const ULONG hashMul = GetHashMultiplier();
     if (s && Length)
     {
         if (Length > 2048)
@@ -155,7 +163,7 @@ ULONG Utils::HashStringW(IN CONST PWCHAR s, IN SIZE_T Length, IN BOOLEAN bIgnore
             {
                 break;
             }
-            Result *= 0x1003f;
+            Result *= hashMul;
             if (bIgnoreCase && c >= L'A' && c <= L'Z')
             {
                 Result += L'a' + c - L'A';

@@ -544,6 +544,8 @@ static NTSTATUS MkRpc_HandleHeartbeat(_In_ PLEECHRPC_MSG_HDR pReq, _In_ ULONG cb
 
     if (!DrvSecurity::VerifyAndRefreshChallenge(clientChallenge, clientResponse, &driverChallenge, &driverResponse))
     {
+        ExceptionReporter_ReportFormat("MkRpc_HandleHeartbeat", STATUS_ACCESS_DENIED,
+            "Heartbeat challenge failed (ClientId=%u, cbIn=%u)", pReq->dwRpcClientID, cbIn);
         return STATUS_ACCESS_DENIED;
     }
 

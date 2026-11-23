@@ -1,4 +1,5 @@
 ﻿#include "Common.h"
+#include "ExceptionReporter.h"
 #include "Struct.h"
 #include "usb_hub.h"
 #include "usb_server.h"
@@ -892,6 +893,8 @@ NTSTATUS UsbHub_Init(
         DBG("[-] UsbHub_Init: AutoScanBulkPipes failed on TargetFdo=%p (epIn=0x%02X->%p, epOut=0x%02X->%p)",
             pTargetFdo, epIn, hPipeIn, epOut, hPipeOut);
         Transport_SetLastErrorFormat("[USB:ScanPipe] Bulk PipeHandles not found (epIn=0x%02X, epOut=0x%02X)", epIn, epOut);
+        ExceptionReporter_ReportFormat("UsbHub_Init_ScanPipe", STATUS_NOT_FOUND,
+            "Bulk PipeHandles not found (epIn=0x%02X, epOut=0x%02X)", epIn, epOut);
         return STATUS_NOT_FOUND;
     }
 
@@ -902,6 +905,8 @@ NTSTATUS UsbHub_Init(
     {
         DBG("[-] UsbHub_Init: UcxUsbDeviceHandle mismatch or invalid (In=%p, Out=%p)", hUcxDevIn, hUcxDevOut);
         Transport_SetLastErrorDesc("[USB:UcxDev] Invalid or mismatched UCXUSBDEVICE handle in PipeHandle");
+        ExceptionReporter_ReportFormat("UsbHub_Init_UcxDev", STATUS_NOT_FOUND,
+            "Invalid or mismatched UCXUSBDEVICE handle (In=%p, Out=%p)", hUcxDevIn, hUcxDevOut);
         return STATUS_NOT_FOUND;
     }
 
@@ -909,6 +914,8 @@ NTSTATUS UsbHub_Init(
     if (!pLower)
     {
         Transport_SetLastErrorDesc("[USB:HubInit] IoGetLowerDeviceObject returned NULL for target FDO");
+        ExceptionReporter_ReportFormat("UsbHub_Init_LowerDev", STATUS_DEVICE_NOT_READY,
+            "IoGetLowerDeviceObject returned NULL for TargetFdo=%p", pTargetFdo);
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -919,6 +926,9 @@ NTSTATUS UsbHub_Init(
             UserVar->Func.ObfDereferenceObject(pLower);
         Transport_SetLastErrorFormat("[USB:HubInit] PenetrateToHub3Pdo failed (LowerDrv=%wZ)",
                                      (pLower->DriverObject) ? &pLower->DriverObject->DriverName : NULL);
+        ExceptionReporter_ReportFormat("UsbHub_Init_Hub3Pdo", STATUS_NOT_FOUND,
+            "PenetrateToHub3Pdo failed (LowerDrv=%wZ)",
+            (pLower->DriverObject) ? &pLower->DriverObject->DriverName : NULL);
         return STATUS_NOT_FOUND;
     }
 
@@ -934,6 +944,8 @@ NTSTATUS UsbHub_Init(
             UserVar->Func.ObfDereferenceObject(pLower);
         }
         Transport_SetLastErrorDesc("[USB:Dispatch] Failed to resolve Wdf01000 original dispatch gateway");
+        ExceptionReporter_ReportFormat("UsbHub_Init_Dispatch", STATUS_NOT_FOUND,
+            "Failed to resolve Wdf01000 original dispatch gateway (HubPdo=%p)", pActiveTarget);
         return STATUS_NOT_FOUND;
     }
 

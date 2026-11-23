@@ -1409,6 +1409,8 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
             g_UsbServer.hDevice = NULL;
         }
         Transport_SetLastErrorDesc("[USB:Memory] Insufficient headless MDL pages for FastBuf");
+        ExceptionReporter_ReportFormat("UsbServer_Init_Memory", STATUS_INSUFFICIENT_RESOURCES,
+            "Insufficient headless MDL pages for USB FastBuf");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1442,6 +1444,8 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
             UserVar->Func.ZwClose(g_UsbServer.hDevice);
             g_UsbServer.hDevice = NULL;
         }
+        ExceptionReporter_ReportFormat("UsbServer_Init_WorkItem", STATUS_PROCEDURE_NOT_FOUND,
+            "ExQueueWorkItem missing in UserVar");
         return STATUS_PROCEDURE_NOT_FOUND;
     }
 

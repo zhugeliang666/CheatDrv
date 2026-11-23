@@ -526,12 +526,31 @@ typedef BOOLEAN(NTAPI *PFN_NT_USER_SET_WINDOW_POS)(
 typedef ULONG_PTR(NTAPI *PFN_NT_USER_CALL_HWND_LOCK)(
     _In_ ULONG64 hWnd,
     _In_ ULONG dwRoutine);
+typedef ULONG64(NTAPI *PFN_NT_USER_GET_FOREGROUND_WINDOW)(VOID);
+typedef ULONG_PTR(NTAPI *PFN_NT_USER_QUERY_WINDOW)(
+    _In_ ULONG64 hWnd,
+    _In_ ULONG Index);
+typedef BOOLEAN(NTAPI *PFN_NT_USER_ATTACH_THREAD_INPUT)(
+    _In_ ULONG idAttach,
+    _In_ ULONG idAttachTo,
+    _In_ BOOLEAN fAttach);
+typedef BOOLEAN(NTAPI *PFN_NT_USER_GET_WINDOW_PLACEMENT)(
+    _In_ ULONG64 hWnd,
+    _Inout_ PVOID lpwndpl);
+typedef BOOLEAN(NTAPI *PFN_NT_USER_SHOW_WINDOW)(
+    _In_ ULONG64 hWnd,
+    _In_ LONG nCmdShow);
 
 static PULONG s_pShadowWin32Table = NULL;
 static ULONG s_ShadowWin32Limit = 0;
 
 static PFN_NT_USER_SET_WINDOW_POS s_pfnCachedSetWindowPos = NULL;
 static PFN_NT_USER_CALL_HWND_LOCK s_pfnCachedCallHwndLock = NULL;
+static PFN_NT_USER_GET_FOREGROUND_WINDOW s_pfnCachedGetForegroundWindow = NULL;
+static PFN_NT_USER_QUERY_WINDOW s_pfnCachedQueryWindow = NULL;
+static PFN_NT_USER_ATTACH_THREAD_INPUT s_pfnCachedAttachThreadInput = NULL;
+static PFN_NT_USER_GET_WINDOW_PLACEMENT s_pfnCachedGetWindowPlacement = NULL;
+static PFN_NT_USER_SHOW_WINDOW s_pfnCachedShowWindow = NULL;
 static ULONG s_CachedHwndLockRoutine = 0;
 
 typedef PVOID(NTAPI *PFN_PS_GET_PROCESS_PEB)(_In_ PEPROCESS Process);
@@ -729,6 +748,22 @@ static PVOID ResolveWin32uSyscall(_In_ ULONG syscallId)
     return (PVOID)fnVa;
 }
 
+static PVOID ResolveWin32uProcByName(PCSTR funcName, PVOID *pCacheSlot)
+{
+    if (pCacheSlot && *pCacheSlot)
+        return *pCacheSlot;
+
+    PVOID win32uBase = FindUserModuleBaseByName(L"win32u.dll");
+    ULONG scId = ExtractWin32uSyscallFromUserExport(win32uBase, funcName);
+    if (scId == 0)
+        return NULL;
+
+    PVOID fn = ResolveWin32uSyscall(scId);
+    if (fn && pCacheSlot)
+        *pCacheSlot = fn;
+    return fn;
+}
+
 NTSTATUS KeyboardInput::SetWindowTopmost(_In_ const MK_SET_WINDOW_TOPMOST_REQ *pReq)
 {
     if (!pReq || pReq->hWnd == 0)
@@ -789,22 +824,9 @@ NTSTATUS KeyboardInput::SetWindowTopmost(_In_ const MK_SET_WINDOW_TOPMOST_REQ *p
 
         if (NT_SUCCESS(status) && wantForeground)
         {
-            PFN_NT_USER_CALL_HWND_LOCK pfnCallHwndLock = NULL;
-            if (pReq->SyscallCallHwndLock != 0)
-            {
-                pfnCallHwndLock = (PFN_NT_USER_CALL_HWND_LOCK)ResolveWin32uSyscall(pReq->SyscallCallHwndLock);
-            }
-            else
-            {
-                if (!s_pfnCachedCallHwndLock)
-                {
-                    PVOID win32uBase = FindUserModuleBaseByName(L"win32u.dll");
-                    ULONG scId = ExtractWin32uSyscallFromUserExport(win32uBase, "NtUserCallHwndLock");
-                    if (scId != 0)
-                        s_pfnCachedCallHwndLock = (PFN_NT_USER_CALL_HWND_LOCK)ResolveWin32uSyscall(scId);
-                }
-                pfnCallHwndLock = s_pfnCachedCallHwndLock;
-            }
+            PFN_NT_USER_CALL_HWND_LOCK pfnCallHwndLock = (pReq->SyscallCallHwndLock != 0)
+                ? (PFN_NT_USER_CALL_HWND_LOCK)ResolveWin32uSyscall(pReq->SyscallCallHwndLock)
+                : (PFN_NT_USER_CALL_HWND_LOCK)ResolveWin32uProcByName("NtUserCallHwndLock", (PVOID *)&s_pfnCachedCallHwndLock);
             if (!pfnCallHwndLock)
                 return STATUS_PROCEDURE_NOT_FOUND;
 
@@ -821,7 +843,71 @@ NTSTATUS KeyboardInput::SetWindowTopmost(_In_ const MK_SET_WINDOW_TOPMOST_REQ *p
             if (routine == 0)
                 return STATUS_PROCEDURE_NOT_FOUND;
 
-            pfnCallHwndLock(pReq->hWnd, routine);
+            // 若目标窗口处于最小化状态 (SW_SHOWMINIMIZED == 2)，先恢复显示
+            PFN_NT_USER_GET_WINDOW_PLACEMENT pfnGetPlacement = (PFN_NT_USER_GET_WINDOW_PLACEMENT)ResolveWin32uProcByName(
+                "NtUserGetWindowPlacement", (PVOID *)&s_pfnCachedGetWindowPlacement);
+            PFN_NT_USER_SHOW_WINDOW pfnShowWindow = (PFN_NT_USER_SHOW_WINDOW)ResolveWin32uProcByName(
+                "NtUserShowWindow", (PVOID *)&s_pfnCachedShowWindow);
+            if (pfnGetPlacement && pfnShowWindow && g_pGlobalUserVar &&
+                g_pGlobalUserVar->Func.ZwAllocateVirtualMemory && g_pGlobalUserVar->Func.ZwFreeVirtualMemory)
+            {
+                PVOID pUserPl = NULL;
+                SIZE_T plSize = 64;
+                if (NT_SUCCESS(g_pGlobalUserVar->Func.ZwAllocateVirtualMemory(
+                        ZwCurrentProcess(), &pUserPl, 0, &plSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) && pUserPl)
+                {
+                    RtlZeroMemory(pUserPl, 44);
+                    *(ULONG *)pUserPl = 44; // WINDOWPLACEMENT.length
+                    if (pfnGetPlacement(pReq->hWnd, pUserPl))
+                    {
+                        ULONG showCmd = *(ULONG *)((PUCHAR)pUserPl + 8);
+                        if (showCmd == 2) // SW_SHOWMINIMIZED
+                        {
+                            pfnShowWindow(pReq->hWnd, 9); // SW_RESTORE
+                        }
+                    }
+                    SIZE_T freeSize = 0;
+                    g_pGlobalUserVar->Func.ZwFreeVirtualMemory(ZwCurrentProcess(), &pUserPl, &freeSize, MEM_RELEASE);
+                }
+            }
+
+            // 通过 AttachThreadInput 临时绑定当前前台窗口线程队列，绕过 win32kfull 前台激活锁
+            PFN_NT_USER_GET_FOREGROUND_WINDOW pfnGetFgWnd = (PFN_NT_USER_GET_FOREGROUND_WINDOW)ResolveWin32uProcByName(
+                "NtUserGetForegroundWindow", (PVOID *)&s_pfnCachedGetForegroundWindow);
+            PFN_NT_USER_QUERY_WINDOW pfnQueryWnd = (PFN_NT_USER_QUERY_WINDOW)ResolveWin32uProcByName(
+                "NtUserQueryWindow", (PVOID *)&s_pfnCachedQueryWindow);
+            PFN_NT_USER_ATTACH_THREAD_INPUT pfnAttachInput = (PFN_NT_USER_ATTACH_THREAD_INPUT)ResolveWin32uProcByName(
+                "NtUserAttachThreadInput", (PVOID *)&s_pfnCachedAttachThreadInput);
+
+            ULONG curTid = HandleToULong(PsGetCurrentThreadId());
+            ULONG fgTid = 0;
+            BOOLEAN attached = FALSE;
+            if (pfnGetFgWnd && pfnQueryWnd && pfnAttachInput)
+            {
+                ULONG64 hFgWnd = pfnGetFgWnd();
+                if (hFgWnd != 0 && hFgWnd != pReq->hWnd)
+                {
+                    fgTid = (ULONG)pfnQueryWnd(hFgWnd, 2); // QUERY_WINDOW_UNIQUE_THREAD_ID
+                    if (fgTid != 0 && fgTid != curTid)
+                    {
+                        attached = pfnAttachInput(curTid, fgTid, TRUE);
+                    }
+                }
+            }
+
+            ULONG_PTR fgRes = pfnCallHwndLock(pReq->hWnd, routine);
+
+            if (attached && pfnAttachInput)
+            {
+                pfnAttachInput(curTid, fgTid, FALSE);
+            }
+
+            if (fgRes == 0 || (pfnGetFgWnd && pfnGetFgWnd() != pReq->hWnd))
+            {
+                DBG("[-] SetWindowTopmost: Foreground activation failed (hWnd=0x%llX, attached=%d, fgRes=%llu)",
+                    pReq->hWnd, attached, (ULONG64)fgRes);
+                status = STATUS_UNSUCCESSFUL;
+            }
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)

@@ -668,6 +668,12 @@ static VOID WskProcessClientSession(_In_ PMK_WSK_CLIENT pClient)
     if (!NT_SUCCESS(Status))
     {
         DBG("WskClientWorkerThread [ClientId=%u]: Initial handshake recv failed, status=0x%08X", pClient->ClientId, Status);
+        ExceptionReporter_ReportFormat("WskProcessClientSession_HandshakeRecv", Status,
+            "Initial 8B handshake recv failed (ClientId=%u, IP=%u.%u.%u.%u:%u, Status=0x%08X)",
+            pClient->ClientId,
+            ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[0], ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[1],
+            ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[2], ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[3],
+            RtlUshortByteSwap(pClient->RemoteAddr.sin_port), Status);
         goto Cleanup;
     }
 
@@ -680,6 +686,8 @@ static VOID WskProcessClientSession(_In_ PMK_WSK_CLIENT pClient)
         if (!NT_SUCCESS(Status))
         {
             DBG("WskClientWorkerThread [ClientId=%u]: Send NNG REP handshake failed, status=0x%08X", pClient->ClientId, Status);
+            ExceptionReporter_ReportFormat("WskProcessClientSession_HandshakeSend", Status,
+                "NNG REP handshake send failed (ClientId=%u, Status=0x%08X)", pClient->ClientId, Status);
             goto Cleanup;
         }
         DBG("WskClientWorkerThread [ClientId=%u]: NNG SP Handshake completed successfully (Pipeline Batching Mode)!", pClient->ClientId);
@@ -687,6 +695,13 @@ static VOID WskProcessClientSession(_In_ PMK_WSK_CLIENT pClient)
     else
     {
         DBG("WskClientWorkerThread [ClientId=%u]: Non-NNG connection, falling back to raw TCP", pClient->ClientId);
+        ExceptionReporter_ReportFormat("WskProcessClientSession_NonNng", STATUS_INVALID_NETWORK_RESPONSE,
+            "Non-NNG initial 8B=%02X %02X %02X %02X %02X %02X %02X %02X (ClientId=%u, IP=%u.%u.%u.%u:%u)",
+            InitBuf[0], InitBuf[1], InitBuf[2], InitBuf[3], InitBuf[4], InitBuf[5], InitBuf[6], InitBuf[7],
+            pClient->ClientId,
+            ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[0], ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[1],
+            ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[2], ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[3],
+            RtlUshortByteSwap(pClient->RemoteAddr.sin_port));
     }
 
     while (g_WskServer.fRunning && pClient->fActive)
@@ -1264,6 +1279,7 @@ static VOID WskServerThread(_In_ PVOID Context)
     {
         DBG("WskServerThread: WskRegister failed, status=0x%08X", InitStatus);
         Transport_SetLastErrorFormat("[TCP:WskRegister] WskRegister failed (status=0x%08X)", InitStatus);
+        ExceptionReporter_ReportFormat("WskServerThread_WskRegister", InitStatus, "WskRegister failed (status=0x%08X)", InitStatus);
         Server->InitStatus = InitStatus;
         Server->fRunning = FALSE;
         UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);
@@ -1277,6 +1293,7 @@ static VOID WskServerThread(_In_ PVOID Context)
     {
         DBG("WskServerThread: WskCaptureProviderNPI failed, status=0x%08X", InitStatus);
         Transport_SetLastErrorFormat("[TCP:WskNpi] WskCaptureProviderNPI failed (status=0x%08X)", InitStatus);
+        ExceptionReporter_ReportFormat("WskServerThread_WskCaptureNPI", InitStatus, "WskCaptureProviderNPI failed (status=0x%08X)", InitStatus);
         Server->InitStatus = InitStatus;
         Server->fRunning = FALSE;
         UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);
@@ -1290,6 +1307,7 @@ static VOID WskServerThread(_In_ PVOID Context)
     {
         DBG("WskServerThread: WskSyncSocket (Listen) failed, status=0x%08X", InitStatus);
         Transport_SetLastErrorFormat("[TCP:Socket] WskSyncSocket failed (status=0x%08X)", InitStatus);
+        ExceptionReporter_ReportFormat("WskServerThread_WskSocket", InitStatus, "WskSyncSocket(Listen) failed on port %u (status=0x%08X)", Server->Port, InitStatus);
         Server->InitStatus = InitStatus;
         Server->fRunning = FALSE;
         UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);
@@ -1307,6 +1325,7 @@ static VOID WskServerThread(_In_ PVOID Context)
     {
         DBG("WskServerThread: WskSyncBind to port %u failed, status=0x%08X", Server->Port, InitStatus);
         Transport_SetLastErrorFormat("[TCP:WskBind] WskSyncBind to port %u failed (status=0x%08X)", Server->Port, InitStatus);
+        ExceptionReporter_ReportFormat("WskServerThread_WskBind", InitStatus, "WskSyncBind to port %u failed (status=0x%08X)", Server->Port, InitStatus);
         Server->InitStatus = InitStatus;
         Server->fRunning = FALSE;
         UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);
