@@ -98,8 +98,8 @@
   <ItemGroup>
     <ClInclude Include="loader_common.h" />
     <ClInclude Include="scm_loader.h" />
-    <ClInclude Include="single_shm_client.h" />
-    <ClInclude Include="..\Core\SingleShmAbi.h" />
+    <ClInclude Include="shm_client.h" />
+    <ClInclude Include="..\Core\ShmAbi.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

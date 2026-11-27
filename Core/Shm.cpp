@@ -1,8 +1,8 @@
-#include "SingleShm.h"
+#include "Shm.h"
 #include "KeyboardInput.h"
 #include "LeechCoreEngine.h"
 #include "MachenikeString.h"
-#include "SingleAuth.h"
+#include "Auth.h"
 #include "Main.h"
 #include "Utils.h"
 #include <intrin.h>
@@ -215,7 +215,7 @@ static VOID ExecuteLaneRequest(MK_SHM_CHANNEL *ch, ULONG laneIdx)
     ULONG64 val1 = 0;
     const BOOLEAN bypassCache = (localReq.Flags & MK_SHM_FLAG_BYPASS_CACHE) != 0;
 
-    if (localReq.Op != MK_SHM_OP_AUTH_HEARTBEAT && localReq.Op != MK_SHM_OP_NOP && !SingleAuth::FastVerifySession())
+    if (localReq.Op != MK_SHM_OP_AUTH_HEARTBEAT && localReq.Op != MK_SHM_OP_NOP && !Auth::FastVerifySession())
     {
         status = STATUS_ACCESS_DENIED;
     }
@@ -635,7 +635,7 @@ static VOID ExecuteLaneRequest(MK_SHM_CHANNEL *ch, ULONG laneIdx)
         MK_U64 drvCh = 0;
         MK_U64 drvRsp = 0;
         MK_U32 authFlags = 0;
-        status = SingleAuth::HandleShmHeartbeat(ownerPid, &hbReq, &drvCh, &drvRsp, &authFlags);
+        status = Auth::HandleShmHeartbeat(ownerPid, &hbReq, &drvCh, &drvRsp, &authFlags);
         val0 = drvCh;
         val1 = drvRsp;
         outBytes = authFlags;
@@ -916,7 +916,7 @@ static NTSTATUS EnsureWorkerStarted(VOID)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS SingleShm::Initialize(_In_ PDRIVER_OBJECT pDriverObj, _In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
+NTSTATUS Shm::Initialize(_In_ PDRIVER_OBJECT pDriverObj, _In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
 {
     if (!pDriverObj || !UserVar)
         return STATUS_INVALID_PARAMETER;
@@ -944,13 +944,13 @@ NTSTATUS SingleShm::Initialize(_In_ PDRIVER_OBJECT pDriverObj, _In_ MACHENIKE_KE
 
     ShmZeroMem(&s_FastIoDispatch, sizeof(s_FastIoDispatch));
     s_FastIoDispatch.SizeOfFastIoDispatch = sizeof(FAST_IO_DISPATCH);
-    s_FastIoDispatch.FastIoDeviceControl = SingleShm::FastIoDeviceControl;
+    s_FastIoDispatch.FastIoDeviceControl = Shm::FastIoDeviceControl;
     pDriverObj->FastIoDispatch = &s_FastIoDispatch;
     s_pRegisteredDrv = pDriverObj;
     return STATUS_SUCCESS;
 }
 
-VOID SingleShm::Shutdown(VOID)
+VOID Shm::Shutdown(VOID)
 {
     MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
     if (s_pRegisteredDrv)
@@ -1008,7 +1008,7 @@ static MK_SHM_FILE_CTX *AllocFileCtx(PFILE_OBJECT pFileObj, MK_SHM_CHANNEL *ch, 
     return picked;
 }
 
-NTSTATUS SingleShm::HandleRegisterIoctl(_In_ PFILE_OBJECT pFileObj, _In_reads_bytes_(inLen) const VOID *inBuf,
+NTSTATUS Shm::HandleRegisterIoctl(_In_ PFILE_OBJECT pFileObj, _In_reads_bytes_(inLen) const VOID *inBuf,
                                          _In_ ULONG inLen, _Out_writes_bytes_(outLen) VOID *outBuf, _In_ ULONG outLen,
                                          _Out_ PULONG_PTR pBytesReturned)
 {
@@ -1213,7 +1213,7 @@ NTSTATUS SingleShm::HandleRegisterIoctl(_In_ PFILE_OBJECT pFileObj, _In_reads_by
     return STATUS_SUCCESS;
 }
 
-NTSTATUS SingleShm::HandleBindIoctl(_In_ PFILE_OBJECT pFileObj, _In_reads_bytes_(inLen) const VOID *inBuf,
+NTSTATUS Shm::HandleBindIoctl(_In_ PFILE_OBJECT pFileObj, _In_reads_bytes_(inLen) const VOID *inBuf,
                                     _In_ ULONG inLen)
 {
     if (!pFileObj || !inBuf || inLen < sizeof(MK_SHM_BIND_REQ))
@@ -1254,13 +1254,13 @@ NTSTATUS SingleShm::HandleBindIoctl(_In_ PFILE_OBJECT pFileObj, _In_reads_bytes_
     return STATUS_SUCCESS;
 }
 
-NTSTATUS SingleShm::HandleUnregisterIoctl(_In_ PFILE_OBJECT pFileObj)
+NTSTATUS Shm::HandleUnregisterIoctl(_In_ PFILE_OBJECT pFileObj)
 {
     CleanupByFileObject(pFileObj);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS SingleShm::HandleCommitIoctl(_In_ PFILE_OBJECT pFileObj, _In_ ULONG LaneIndex)
+NTSTATUS Shm::HandleCommitIoctl(_In_ PFILE_OBJECT pFileObj, _In_ ULONG LaneIndex)
 {
     MK_SHM_CHANNEL *ch = AcquireChannelForFile(pFileObj);
     if (!ch)
@@ -1270,7 +1270,7 @@ NTSTATUS SingleShm::HandleCommitIoctl(_In_ PFILE_OBJECT pFileObj, _In_ ULONG Lan
     return STATUS_SUCCESS;
 }
 
-VOID SingleShm::CleanupByFileObject(_In_ PFILE_OBJECT pFileObj)
+VOID Shm::CleanupByFileObject(_In_ PFILE_OBJECT pFileObj)
 {
     if (!pFileObj)
         return;
@@ -1303,7 +1303,7 @@ VOID SingleShm::CleanupByFileObject(_In_ PFILE_OBJECT pFileObj)
     }
 }
 
-BOOLEAN NTAPI SingleShm::FastIoDeviceControl(_In_ PFILE_OBJECT FileObject, _In_ BOOLEAN Wait,
+BOOLEAN NTAPI Shm::FastIoDeviceControl(_In_ PFILE_OBJECT FileObject, _In_ BOOLEAN Wait,
                                              _In_opt_ PVOID InputBuffer, _In_ ULONG InputBufferLength,
                                              _Out_opt_ PVOID OutputBuffer, _In_ ULONG OutputBufferLength,
                                              _In_ ULONG IoControlCode, _Out_ PIO_STATUS_BLOCK IoStatus,
@@ -1323,7 +1323,7 @@ BOOLEAN NTAPI SingleShm::FastIoDeviceControl(_In_ PFILE_OBJECT FileObject, _In_ 
     if (IoControlCode == IOCTL_MK_SHM_COMMIT_LANE0 || IoControlCode == IOCTL_MK_SHM_COMMIT_LANE1 ||
         IoControlCode == IOCTL_MK_SHM_COMMIT_LANE2 || IoControlCode == IOCTL_MK_SHM_COMMIT_LANE3)
     {
-        if (!SingleAuth::FastCheckAuthorized(FileObject))
+        if (!Auth::FastCheckAuthorized(FileObject))
         {
             IoStatus->Status = STATUS_ACCESS_DENIED;
             IoStatus->Information = 0;

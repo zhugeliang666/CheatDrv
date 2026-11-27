@@ -1,8 +1,8 @@
 ﻿#pragma once
 #include "Common.h"
-#include "SingleShmAbi.h"
+#include "ShmAbi.h"
 
-class SingleShm
+class Shm
 {
   public:
     static NTSTATUS Initialize(_In_ PDRIVER_OBJECT pDriverObj, _In_ MACHENIKE_KERNEL_INTERFACE *UserVar);

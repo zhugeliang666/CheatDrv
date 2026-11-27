@@ -3,9 +3,9 @@
 #include "KeyboardInput.h"
 #include "LeechCoreEngine.h"
 #include "MachenikeString.h"
-#include "SingleAuth.h"
+#include "Auth.h"
 #include "Main.h"
-#include "SingleShm.h"
+#include "Shm.h"
 #include "Struct.h"
 #include "Utils.h"
 #include "VtEngine.h"
@@ -346,13 +346,13 @@ static NTSTATUS DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     {
         ULONG currentToken = 0;
         if (NT_SUCCESS(ParseTokenFromFileName(&pIrpStack->FileObject->FileName, &currentToken)) &&
-            SingleAuth::ValidateDynamicToken(currentToken, currentPid))
+            Auth::ValidateDynamicToken(currentToken, currentPid))
         {
             DRV_BOOT_CONFIG_EX cfgEx = {};
             PVOID pMatchedAnchor = NULL;
             if (NT_SUCCESS(DrvSecurity::ScanAndDecryptUserPayload(currentToken, &cfgEx, &pMatchedAnchor)))
             {
-                if (SingleAuth::ActivatePrimarySession(pIrpStack->FileObject, currentPid, &cfgEx))
+                if (Auth::ActivatePrimarySession(pIrpStack->FileObject, currentPid, &cfgEx))
                 {
                     if (g_pGlobalUserVar && g_pGlobalUserVar->Func.memcpy)
                         g_pGlobalUserVar->Func.memcpy(&g_BootConfigEx, &cfgEx, sizeof(g_BootConfigEx));
@@ -373,7 +373,7 @@ static NTSTATUS DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
                 }
                 RtlSecureZeroMemory(&cfgEx, sizeof(cfgEx));
             }
-            else if (SingleAuth::AuthorizeAuxHandle(pIrpStack->FileObject, currentPid))
+            else if (Auth::AuthorizeAuxHandle(pIrpStack->FileObject, currentPid))
             {
                 status = STATUS_SUCCESS;
             }
@@ -498,8 +498,8 @@ static NTSTATUS DispatchCleanup(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
     if (pIrpStack && pIrpStack->FileObject)
     {
-        SingleShm::CleanupByFileObject(pIrpStack->FileObject);
-        SingleAuth::RevokeHandle(pIrpStack->FileObject);
+        Shm::CleanupByFileObject(pIrpStack->FileObject);
+        Auth::RevokeHandle(pIrpStack->FileObject);
     }
     pIrp->IoStatus.Status = STATUS_SUCCESS;
     pIrp->IoStatus.Information = 0;
@@ -513,8 +513,8 @@ static NTSTATUS DispatchClose(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
     if (pIrpStack && pIrpStack->FileObject)
     {
-        SingleShm::CleanupByFileObject(pIrpStack->FileObject);
-        SingleAuth::RevokeHandle(pIrpStack->FileObject);
+        Shm::CleanupByFileObject(pIrpStack->FileObject);
+        Auth::RevokeHandle(pIrpStack->FileObject);
     }
     DBG("[*] DispatchClose: Handle closed");
     pIrp->IoStatus.Status = STATUS_SUCCESS;
@@ -538,7 +538,7 @@ static NTSTATUS IoDeviceControl(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     UNREFERENCED_PARAMETER(outBufLen);
     UNREFERENCED_PARAMETER(outBuf);
 
-    if (!SingleAuth::VerifyIoctlAuthorized(irpSp->FileObject))
+    if (!Auth::VerifyIoctlAuthorized(irpSp->FileObject))
     {
         pIrp->IoStatus.Status = STATUS_ACCESS_DENIED;
         pIrp->IoStatus.Information = 0;
@@ -587,19 +587,19 @@ static NTSTATUS IoDeviceControl(PDEVICE_OBJECT pDevObj, PIRP pIrp)
         DBG("[+] IoDeviceControl: Closed input device state (0x%08X)", status);
         break;
     case IOCTL_MK_SHM_REGISTER:
-        status = SingleShm::HandleRegisterIoctl(irpSp->FileObject, inBuf, inBufLen, outBuf, outBufLen, &bytesReturned);
+        status = Shm::HandleRegisterIoctl(irpSp->FileObject, inBuf, inBufLen, outBuf, outBufLen, &bytesReturned);
         break;
     case IOCTL_MK_SHM_UNREGISTER:
-        status = SingleShm::HandleUnregisterIoctl(irpSp->FileObject);
+        status = Shm::HandleUnregisterIoctl(irpSp->FileObject);
         break;
     case IOCTL_MK_SHM_BIND:
-        status = SingleShm::HandleBindIoctl(irpSp->FileObject, inBuf, inBufLen);
+        status = Shm::HandleBindIoctl(irpSp->FileObject, inBuf, inBufLen);
         break;
     case IOCTL_MK_SHM_COMMIT_LANE0:
     case IOCTL_MK_SHM_COMMIT_LANE1:
     case IOCTL_MK_SHM_COMMIT_LANE2:
     case IOCTL_MK_SHM_COMMIT_LANE3:
-        status = SingleShm::HandleCommitIoctl(irpSp->FileObject, (ioControlCode - IOCTL_MK_SHM_COMMIT_LANE0) >> 2);
+        status = Shm::HandleCommitIoctl(irpSp->FileObject, (ioControlCode - IOCTL_MK_SHM_COMMIT_LANE0) >> 2);
         break;
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
@@ -617,15 +617,15 @@ static VOID DriverUnload(PDRIVER_OBJECT pDriverObj)
 {
     UNREFERENCED_PARAMETER(pDriverObj);
     MACHENIKE_KERNEL_INTERFACE *UserVar = g_pGlobalUserVar;
-    DBG("[*] DriverUnload: Unloading SingleMode driver...");
+    DBG("[*] DriverUnload: Unloading MapleDrv driver...");
 
 #if ENABLE_VT_FRAMEWORK
     VtEngine::Cleanup(UserVar);
     DBG("[*] DriverUnload: VtEngine::Cleanup completed");
 #endif
 
-    SingleShm::Shutdown();
-    SingleAuth::Reset();
+    Shm::Shutdown();
+    Auth::Reset();
     LeechCoreEngine::Cleanup();
 
     if (UserVar)
@@ -670,7 +670,7 @@ NTSTATUS DriverMain::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
 
     NTSTATUS lcStatus = LeechCoreEngine::Initialize(UserVar);
     UNREFERENCED_PARAMETER(lcStatus);
-    DBG("[*] SingleMode::Initialize: LeechCoreEngine::Initialize -> 0x%08X", lcStatus);
+    DBG("[*] MapleDrv::Initialize: LeechCoreEngine::Initialize -> 0x%08X", lcStatus);
 
     BOOLEAN bIsManualMap = (MK_ENABLE_MANUAL_MAP != 0);
     __try
@@ -708,10 +708,10 @@ NTSTATUS DriverMain::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
     }
 
 #if ENABLE_VT_FRAMEWORK
-    DBG("[*] SingleMode::DriverEntry: Mode=%s, calling VtEngine::Initialize(flags=0x%08X)...",
+    DBG("[*] MapleDrv::DriverEntry: Mode=%s, calling VtEngine::Initialize(flags=0x%08X)...",
         bIsManualMap ? "ManualMap" : "NormalSCM", vtBootFlags);
     VtEngine::Initialize(UserVar, vtBootFlags);
-    DBG("[*] SingleMode::DriverEntry: VtEngine active=%d", (int)VtEngine::IsActive());
+    DBG("[*] MapleDrv::DriverEntry: VtEngine active=%d", (int)VtEngine::IsActive());
 #endif
 
     if (bIsManualMap)
@@ -733,13 +733,13 @@ NTSTATUS DriverMain::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
     }
     else
     {
-        SingleAuth::Initialize();
+        Auth::Initialize();
         pDriverObj->DriverUnload = DriverUnload;
         pDriverObj->MajorFunction[IRP_MJ_CREATE] = DispatchCreate;
         pDriverObj->MajorFunction[IRP_MJ_CLEANUP] = DispatchCleanup;
         pDriverObj->MajorFunction[IRP_MJ_CLOSE] = DispatchClose;
         pDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL] = IoDeviceControl;
-        SingleShm::Initialize(pDriverObj, UserVar);
+        Shm::Initialize(pDriverObj, UserVar);
 
         static const WCHAR s_EncDev[] = {
             (WCHAR)(L'\\' ^ 0xA5A5), (WCHAR)(L'D' ^ 0xA5A5), (WCHAR)(L'e' ^ 0xA5A5), (WCHAR)(L'v' ^ 0xA5A5),

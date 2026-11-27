@@ -1,12 +1,12 @@
 ﻿// ============================================================
-// main.cpp — i225v / Machenike 加载器主程序 (支持 Release / SingleMode 双模式)
+// main.cpp — i225v / Machenike 加载器主程序 (支持 Release / MapleDrv 双模式)
 //
 // 功能：
 //   1. 检查管理员权限
-//   2. SCM / VT 驱动加载，SingleMode 下接入 4-Lane SHM + FastIo 零降级通讯验证
+//   2. SCM / VT 驱动加载，MapleDrv 下接入 4-Lane SHM + FastIo 零降级通讯验证
 //   3. 输入 / 窗口置顶 / SHM 页表缓存端到端诊断测试
 #include "loader_common.h"
-#include "single_shm_client.h"
+#include "shm_client.h"
 #if ENABLE_VT_FRAMEWORK
 #include "vt_loader.h"
 #endif
@@ -91,10 +91,10 @@ static bool ElevateAndRestart(int argc, wchar_t *argv[])
     return true;
 }
 
-static HANDLE OpenTargetDriverDevice(bool singleModeActive, const DRV_BOOT_CONFIG_EX *cfgEx)
+static HANDLE OpenTargetDriverDevice(bool shmModeActive, const DRV_BOOT_CONFIG_EX *cfgEx)
 {
-    if (singleModeActive)
-        return SingleShmClient::OpenRawDevice();
+    if (shmModeActive)
+        return ShmClient::OpenRawDevice();
     return OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE, 10, 100, cfgEx);
 }
@@ -172,10 +172,10 @@ typedef struct _MK_MOUSE_INPUT_REQ
 static_assert(sizeof(MK_MOUSE_INPUT_REQ) == 24, "MK_MOUSE_INPUT_REQ ABI mismatch");
 #endif
 
-static bool VerifySingleModeShmHandshake(HANDLE existingHandle, bool verbose)
+static bool VerifyShmHandshake(HANDLE existingHandle, bool verbose)
 {
     MK_LOADER_SHM_CTX ctx{};
-    if (!SingleShmClient::Open(&ctx, existingHandle, 0))
+    if (!ShmClient::Open(&ctx, existingHandle, 0))
     {
         LOG_ERR("[SHM] 4-Lane SHM Register/Bind failed (old driver or unsupported IOCTL; zero-fallback abort).");
         return false;
@@ -183,39 +183,39 @@ static bool VerifySingleModeShmHandshake(HANDLE existingHandle, bool verbose)
 
     uint64_t cr3 = 0, secBase = 0;
     const DWORD selfPid = GetCurrentProcessId();
-    if (!SingleShmClient::QueryCr3(&ctx, selfPid, &cr3, &secBase) || cr3 == 0 || secBase == 0)
+    if (!ShmClient::QueryCr3(&ctx, selfPid, &cr3, &secBase) || cr3 == 0 || secBase == 0)
     {
         LOG_ERR("[SHM] MK_SHM_OP_QUERY_CR3 failed for selfPid=%lu.", selfPid);
-        SingleShmClient::Close(&ctx);
+        ShmClient::Close(&ctx);
         return false;
     }
 
     uint16_t mz = 0;
     uint64_t walkUs = 0;
-    if (!SingleShmClient::ReadVirt(&ctx, cr3, selfPid, secBase, &mz, sizeof(mz), MK_SHM_FLAG_BYPASS_CACHE, &walkUs) ||
+    if (!ShmClient::ReadVirt(&ctx, cr3, selfPid, secBase, &mz, sizeof(mz), MK_SHM_FLAG_BYPASS_CACHE, &walkUs) ||
         mz != 0x5A4DU)
     {
         LOG_ERR("[SHM] MK_SHM_OP_READ_VIRT self MZ header check failed (mz=0x%04X).", mz);
-        SingleShmClient::Close(&ctx);
+        ShmClient::Close(&ctx);
         return false;
     }
 
     if (verbose)
     {
         uint64_t ops = 0, items = 0, l1 = 0, l2 = 0, walks = 0;
-        SingleShmClient::QueryStats(&ctx, &ops, &items, &l1, &l2, &walks);
+        ShmClient::QueryStats(&ctx, &ops, &items, &l1, &l2, &walks);
         LOG_OK("[SHM] 4-Lane FastIo handshake verified (PID=%lu, CR3=0x%llX, Base=0x%llX, MZ=0x%04X, Walk=%lluus, Ops=%llu, Walks=%llu).",
                selfPid, cr3, secBase, mz, walkUs, ops, walks);
     }
 
-    SingleShmClient::Close(&ctx);
+    ShmClient::Close(&ctx);
     return true;
 }
 
-static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
+static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
 {
     printf("\n=======================================================\n");
-    printf(" [Test] SingleMode 4-Lane SHM + FastIo + PT-Cache Diagnostics\n");
+    printf(" [Test] MapleDrv 4-Lane SHM + FastIo + PT-Cache Diagnostics\n");
     printf("=======================================================\n");
 
     DRV_BOOT_CONFIG_EX cfgEx = {};
@@ -225,17 +225,17 @@ static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
     memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
 
-    HANDLE hDev = OpenTargetDriverDevice(singleModeActive, &cfgEx);
+    HANDLE hDev = OpenTargetDriverDevice(shmModeActive, &cfgEx);
     if (hDev == INVALID_HANDLE_VALUE)
     {
-        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, verify i225v SingleMode driver is loaded).", GetLastError());
+        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, verify i225v MapleDrv driver is loaded).", GetLastError());
         return false;
     }
 
     MK_LOADER_SHM_CTX ctx{};
-    if (!SingleShmClient::Open(&ctx, hDev, 0))
+    if (!ShmClient::Open(&ctx, hDev, 0))
     {
-        LOG_ERR("[SHM] SingleShmClient::Open failed (strict SHM required, zero fallback).");
+        LOG_ERR("[SHM] ShmClient::Open failed (strict SHM required, zero fallback).");
         CloseHandle(hDev);
         return false;
     }
@@ -244,10 +244,10 @@ static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
 
     const uint64_t pid = (targetPid != 0) ? targetPid : static_cast<uint64_t>(GetCurrentProcessId());
     uint64_t cr3 = 0, secBase = 0;
-    if (!SingleShmClient::QueryCr3(&ctx, pid, &cr3, &secBase) || cr3 == 0 || secBase == 0)
+    if (!ShmClient::QueryCr3(&ctx, pid, &cr3, &secBase) || cr3 == 0 || secBase == 0)
     {
         LOG_ERR("[SHM] QueryCr3 failed for PID=%llu.", pid);
-        SingleShmClient::Close(&ctx);
+        ShmClient::Close(&ctx);
         CloseHandle(hDev);
         return false;
     }
@@ -256,11 +256,11 @@ static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
     // 1. 强制绕过缓存 vs L1/L2 页表缓存命中对比读 PE 头
     IMAGE_DOS_HEADER dos{};
     uint64_t walkUs = 0;
-    if (!SingleShmClient::ReadVirt(&ctx, cr3, pid, secBase, &dos, sizeof(dos), MK_SHM_FLAG_BYPASS_CACHE, &walkUs) ||
+    if (!ShmClient::ReadVirt(&ctx, cr3, pid, secBase, &dos, sizeof(dos), MK_SHM_FLAG_BYPASS_CACHE, &walkUs) ||
         dos.e_magic != IMAGE_DOS_SIGNATURE)
     {
         LOG_ERR("[SHM] Bypass-cache PE DOS read failed.");
-        SingleShmClient::Close(&ctx);
+        ShmClient::Close(&ctx);
         CloseHandle(hDev);
         return false;
     }
@@ -269,12 +269,12 @@ static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
     uint64_t cachedUs = 0;
     for (int iter = 0; iter < 5; iter++)
     {
-        if (!SingleShmClient::ReadVirt(&ctx, cr3, pid, secBase + static_cast<uint32_t>(dos.e_lfanew), &ntSig,
+        if (!ShmClient::ReadVirt(&ctx, cr3, pid, secBase + static_cast<uint32_t>(dos.e_lfanew), &ntSig,
                                        sizeof(ntSig), 0, &cachedUs) ||
             ntSig != IMAGE_NT_SIGNATURE)
         {
             LOG_ERR("[SHM] Cached NT signature read failed (iter=%d, sig=0x%08X).", iter, ntSig);
-            SingleShmClient::Close(&ctx);
+            ShmClient::Close(&ctx);
             CloseHandle(hDev);
             return false;
         }
@@ -289,11 +289,11 @@ static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
     };
     uint32_t bOk[2]{};
     uint8_t bData[12]{};
-    if (!SingleShmClient::ReadBatch(&ctx, cr3, pid, bItems, 2u, bOk, bData, sizeof(bData)) || bOk[0] == 0 ||
+    if (!ShmClient::ReadBatch(&ctx, cr3, pid, bItems, 2u, bOk, bData, sizeof(bData)) || bOk[0] == 0 ||
         bOk[1] == 0)
     {
         LOG_ERR("[SHM] MK_SHM_OP_READ_BATCH failed.");
-        SingleShmClient::Close(&ctx);
+        ShmClient::Close(&ctx);
         CloseHandle(hDev);
         return false;
     }
@@ -309,16 +309,16 @@ static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
         uint64_t readBack = 0;
 
         // 先缓存读取让目标 VA 进入 L1
-        SingleShmClient::ReadVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &readBack, sizeof(readBack));
-        if (!SingleShmClient::WriteVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &expectedNew,
+        ShmClient::ReadVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &readBack, sizeof(readBack));
+        if (!ShmClient::WriteVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &expectedNew,
                                         sizeof(expectedNew)) ||
-            !SingleShmClient::ReadVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &readBack,
+            !ShmClient::ReadVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &readBack,
                                        sizeof(readBack)) ||
             readBack != expectedNew)
         {
             LOG_ERR("[SHM] WriteVirt + L1-invalidation verification failed (got=0x%llX, want=0x%llX).",
                     readBack, expectedNew);
-            SingleShmClient::Close(&ctx);
+            ShmClient::Close(&ctx);
             CloseHandle(hDev);
             return false;
         }
@@ -329,22 +329,22 @@ static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
         cItem.ReadSize = 8;
         uint32_t cOk = 0;
         uint64_t cOut = 0;
-        if (!SingleShmClient::ReadChainBatch(&ctx, cr3, pid, &cItem, 1u, &cOk, reinterpret_cast<uint8_t *>(&cOut),
+        if (!ShmClient::ReadChainBatch(&ctx, cr3, pid, &cItem, 1u, &cOk, reinterpret_cast<uint8_t *>(&cOut),
                                              sizeof(cOut)) ||
             cOk == 0 || cOut != expectedNew)
         {
             LOG_ERR("[SHM] MK_SHM_OP_READ_CHAIN_BATCH 3-hop trace failed (ok=%u, val=0x%llX).", cOk, cOut);
-            SingleShmClient::Close(&ctx);
+            ShmClient::Close(&ctx);
             CloseHandle(hDev);
             return false;
         }
         LOG_OK("[SHM] Write-Invalidation (0x%llX) & 3-Hop READ_CHAIN_BATCH passed.", cOut);
 
         MK_MOUSE_INPUT_REQ mZero{};
-        if (!SingleShmClient::SendMouseNoWait(&ctx, &mZero))
+        if (!ShmClient::SendMouseNoWait(&ctx, &mZero))
         {
             LOG_ERR("[SHM] MK_SHM_OP_SEND_MOUSE_NOWAIT failed.");
-            SingleShmClient::Close(&ctx);
+            ShmClient::Close(&ctx);
             CloseHandle(hDev);
             return false;
         }
@@ -352,11 +352,11 @@ static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
     }
 
     uint64_t ops = 0, items = 0, l1 = 0, l2 = 0, walks = 0;
-    SingleShmClient::QueryStats(&ctx, &ops, &items, &l1, &l2, &walks);
+    ShmClient::QueryStats(&ctx, &ops, &items, &l1, &l2, &walks);
     LOG_OK("[SHM] Telemetry Stats: Ops=%llu, Items=%llu, L1Hits=%llu, L2Hits=%llu, FullWalks=%llu",
            ops, items, l1, l2, walks);
 
-    SingleShmClient::Close(&ctx);
+    ShmClient::Close(&ctx);
     CloseHandle(hDev);
     return true;
 }
@@ -454,7 +454,7 @@ static bool ParseKeyToken(const char *tok, USHORT *outScanCode, USHORT *outExtFl
     return true;
 }
 
-static bool RunKeyboardInputTest(bool interactive, bool singleModeActive)
+static bool RunKeyboardInputTest(bool interactive, bool shmModeActive)
 {
     printf("\n=======================================================\n");
     printf(" [Test] Driver-Level Keyboard Input Test (SHM FastIo + IOCTL)\n");
@@ -469,20 +469,20 @@ static bool RunKeyboardInputTest(bool interactive, bool singleModeActive)
     memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
 
-    HANDLE hDevice = OpenTargetDriverDevice(singleModeActive, &cfgEx);
+    HANDLE hDevice = OpenTargetDriverDevice(shmModeActive, &cfgEx);
     if (hDevice == INVALID_HANDLE_VALUE)
     {
-        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, please verify SingleMode/Normal driver is loaded)",
+        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, please verify MapleDrv/Normal driver is loaded)",
                 GetLastError());
         return false;
     }
     LOG_OK("Connected to driver device '%ls'.", MK_USER_DEVICE_NAME);
 
     MK_LOADER_SHM_CTX shmCtx{};
-    const bool shmOk = SingleShmClient::Open(&shmCtx, hDevice, 0);
-    if (!shmOk && singleModeActive)
+    const bool shmOk = ShmClient::Open(&shmCtx, hDevice, 0);
+    if (!shmOk && shmModeActive)
     {
-        LOG_ERR("[SHM] 4-Lane SHM Register/Bind failed in SingleMode (strict zero-fallback).");
+        LOG_ERR("[SHM] 4-Lane SHM Register/Bind failed in MapleDrv (strict zero-fallback).");
         CloseHandle(hDevice);
         return false;
     }
@@ -569,7 +569,7 @@ static bool RunKeyboardInputTest(bool interactive, bool singleModeActive)
         const bool useFastShmNoWait = shmOk && (req.HoldMs == 0) && ((req.Flags & MK_KEY_FLAG_CLICK) == 0);
         if (useFastShmNoWait)
         {
-            ok = SingleShmClient::SendKeyNoWait(&shmCtx, &req) ? TRUE : FALSE;
+            ok = ShmClient::SendKeyNoWait(&shmCtx, &req) ? TRUE : FALSE;
             if (ok)
             {
                 LOG_OK("SHM_SEND_KEY_NOWAIT (Lane2 FastIo) succeeded! (MakeCode=0x%02X Flags=0x%04X Mod=0x%02X)",
@@ -601,7 +601,7 @@ static bool RunKeyboardInputTest(bool interactive, bool singleModeActive)
 
     if (shmOk)
     {
-        SingleShmClient::Close(&shmCtx);
+        ShmClient::Close(&shmCtx);
     }
     CloseHandle(hDevice);
     return true;
@@ -1027,7 +1027,7 @@ static HWND FindNotepadOrByTitle(const char *keyword)
     return ctx.FoundHwnd;
 }
 
-static bool RunWindowTopmostTest(bool singleModeActive)
+static bool RunWindowTopmostTest(bool shmModeActive)
 {
     printf("\n=======================================================\n");
     printf(" [Test] Notepad Topmost & Foreground Activation (IOCTL)\n");
@@ -1046,7 +1046,7 @@ static bool RunWindowTopmostTest(bool singleModeActive)
     memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
 
-    HANDLE hDevice = OpenTargetDriverDevice(singleModeActive, &cfgEx);
+    HANDLE hDevice = OpenTargetDriverDevice(shmModeActive, &cfgEx);
     if (hDevice == INVALID_HANDLE_VALUE)
     {
         LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, verify driver is loaded)", GetLastError());
@@ -1149,8 +1149,8 @@ int wmain(int argc, wchar_t *argv[])
     bool reloadRequested = false;
     bool unloadRequested = false;
     bool unloadAll = false;
-    bool singleMode = true;
-    bool singleExplicit = false;
+    bool shmMode = true;
+    bool directExplicit = false;
     bool testShmRequested = false;
     uint64_t testShmPid = 0;
     bool testKeyRequested = false;
@@ -1175,8 +1175,8 @@ int wmain(int argc, wchar_t *argv[])
         }
         else if (_wcsicmp(argv[i], L"--single") == 0 || _wcsicmp(argv[i], L"-s") == 0)
         {
-            singleMode = true;
-            singleExplicit = true;
+            shmMode = true;
+            directExplicit = true;
         }
         else if (_wcsicmp(argv[i], L"--test-shm") == 0)
         {
@@ -1212,7 +1212,7 @@ int wmain(int argc, wchar_t *argv[])
     // 静默模式与中性输出，避免明文特征暴露于进程内存中
     (void)interactive;
     (void)forceRequested;
-    (void)singleExplicit;
+    (void)directExplicit;
 
     // ---- 1. 检查管理员权限 ----
     if (!IsRunAsAdmin())
@@ -1243,7 +1243,7 @@ int wmain(int argc, wchar_t *argv[])
         }
         LOG_INFO("Unload requested: stopping driver services (i225v / Machenike)...");
 #if ENABLE_VT_FRAMEWORK
-        if (!singleMode)
+        if (!shmMode)
         {
             bool const unloaded = VtLoader::UnloadAllDrivers();
             return unloaded ? 0 : 1;
@@ -1261,17 +1261,17 @@ int wmain(int argc, wchar_t *argv[])
 
     if (testShmRequested)
     {
-        bool const res = RunShmDiagnosticsTest(singleMode, testShmPid);
+        bool const res = RunShmDiagnosticsTest(shmMode, testShmPid);
         return res ? 0 : 1;
     }
     if (testKeyRequested)
     {
-        bool const res = RunKeyboardInputTest(false, singleMode);
+        bool const res = RunKeyboardInputTest(false, shmMode);
         return res ? 0 : 1;
     }
     if (testTopmostRequested)
     {
-        bool const res = RunWindowTopmostTest(singleMode);
+        bool const res = RunWindowTopmostTest(shmMode);
         return res ? 0 : 1;
     }
 
@@ -1314,7 +1314,7 @@ int wmain(int argc, wchar_t *argv[])
 #endif
     bootConfigEx.Base.Flags = 0;
 #if ENABLE_VT_FRAMEWORK
-    bool enableVt = !singleMode;
+    bool enableVt = !shmMode;
     if (enableVt)
         bootConfigEx.Base.Flags |= DRV_BOOT_FLAG_ENABLE_VT;
     payload_u64 mkLoadMode = MAPCTL_MK_MODE_NORMAL;
@@ -1532,13 +1532,13 @@ int wmain(int argc, wchar_t *argv[])
     bool menuKeyTest = false;
     bool menuTopmostTest = false;
 #if ENABLE_VT_FRAMEWORK
-    if (interactive && !mkLoadModeExplicit && !vtCmd && !singleExplicit)
+    if (interactive && !mkLoadModeExplicit && !vtCmd && !directExplicit)
     {
         printf("\n=======================================================\n");
         printf(" [?] Select Driver Pipeline Mode:\n");
         printf("     1. SCM Spoof Mode [Recommended] (Intel I225-V Miniport, No Device/Symlink)\n");
         printf("     2. VT Hypervisor Hidden Mode (Intel VT-x / AMD-SVM + Memory Hidden)\n");
-        printf("     3. SingleMode Driver (4-Lane SHM + FastIo SCM Load + Handshake Verify)\n");
+        printf("     3. MapleDrv Driver (4-Lane SHM + FastIo SCM Load + Handshake Verify)\n");
         printf("     4. Unload Driver & Cleanup Services (Stop and remove i225v / Machenike services)\n");
         printf("     5. SHM FastIo Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
         printf("     6. Keyboard Input Test (Lane2 FastIo NoWait + IOCTL_MK_SEND_KEY)\n");
@@ -1572,7 +1572,7 @@ int wmain(int argc, wchar_t *argv[])
             }
             else if (strcmp(p, "3") == 0 || _stricmp(p, "single") == 0)
             {
-                singleMode = true;
+                shmMode = true;
                 enableVt = false;
                 bootConfigEx.Base.Flags &= ~DRV_BOOT_FLAG_ENABLE_VT;
                 mkLoadMode = MAPCTL_MK_MODE_NORMAL;
@@ -1605,12 +1605,12 @@ int wmain(int argc, wchar_t *argv[])
     if (interactive)
     {
         printf("\n=======================================================\n");
-        if (singleMode)
-            printf(" [?] Select Operation [SingleMode 4-Lane SHM + FastIo]:\n");
+        if (shmMode)
+            printf(" [?] Select Operation [MapleDrv 4-Lane SHM + FastIo]:\n");
         else
             printf(" [?] Select Operation:\n");
         printf("     1. Install & Start Driver [Default] (%s)\n",
-               singleMode ? "SingleMode i225v + 4-Lane SHM Handshake" : "Intel I225-V Miniport Mode");
+               shmMode ? "MapleDrv i225v + 4-Lane SHM Handshake" : "Intel I225-V Miniport Mode");
         printf("     2. Unload Driver & Cleanup (Stop and remove i225v service)\n");
         printf("     3. SHM FastIo Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
         printf("     4. Keyboard Input Test (Lane2 FastIo NoWait + IOCTL_MK_SEND_KEY)\n");
@@ -1651,7 +1651,7 @@ int wmain(int argc, wchar_t *argv[])
 #endif
     if (menuShmTest)
     {
-        bool const ok = RunShmDiagnosticsTest(singleMode, 0);
+        bool const ok = RunShmDiagnosticsTest(shmMode, 0);
         if (interactive)
         {
             printf("\nPress any key to exit...");
@@ -1662,12 +1662,12 @@ int wmain(int argc, wchar_t *argv[])
     }
     if (menuTopmostTest)
     {
-        bool const ok = RunWindowTopmostTest(singleMode);
+        bool const ok = RunWindowTopmostTest(shmMode);
         return ok ? 0 : 1;
     }
     if (menuKeyTest)
     {
-        bool const ok = RunKeyboardInputTest(interactive, singleMode);
+        bool const ok = RunKeyboardInputTest(interactive, shmMode);
         return ok ? 0 : 1;
     }
     if (menuUnload)
@@ -1675,7 +1675,7 @@ int wmain(int argc, wchar_t *argv[])
         LOG_INFO("Unload driver selected: stopping driver services (i225v / Machenike)...");
         bool unloaded = true;
 #if ENABLE_VT_FRAMEWORK
-        if (!singleMode)
+        if (!shmMode)
         {
             unloaded = VtLoader::UnloadAllDrivers();
         }
@@ -1699,7 +1699,7 @@ int wmain(int argc, wchar_t *argv[])
     }
 #if ENABLE_TRANSPORT_MODES
     // Interactive user prompt for selecting transport mode & port
-    if (interactive && !modeExplicit && !singleMode)
+    if (interactive && !modeExplicit && !shmMode)
     {
         printf("\n=======================================================\n");
         printf(" [?] Select Transport Protocol:\n");
@@ -1755,7 +1755,7 @@ int wmain(int argc, wchar_t *argv[])
     }
 
     // Interactive user prompt for port configuration (TCP / UDP)
-    if (interactive && !portExplicit && !singleMode && bootConfigEx.Base.TransportMode != DRV_TRANSPORT_USB &&
+    if (interactive && !portExplicit && !shmMode && bootConfigEx.Base.TransportMode != DRV_TRANSPORT_USB &&
         bootConfigEx.Base.TransportMode != DRV_TRANSPORT_RAW_ETH)
     {
         printf(" [?] Enter Communication Port [1-65535] (Press Enter for default: 10001): ");
@@ -1817,7 +1817,7 @@ int wmain(int argc, wchar_t *argv[])
     {
         swprintf_s(drvPath, L"%si225v.sys", exeDir);
     }
-    if (!singleMode)
+    if (!shmMode)
     {
         const wchar_t *pTargetHost = hostDrvName;
         LOG_INFO("Target host driver: %ls%s", pTargetHost, hostExplicit ? " (Explicit)" : " (Default: NVIDIA)");
@@ -1843,7 +1843,7 @@ int wmain(int argc, wchar_t *argv[])
     {
         (void)hostExplicit;
         (void)hostDrvName;
-        LOG_INFO("Pipeline Target: [SingleMode] (i225v.sys, 4-Lane SHM + FastIo, Zero Legacy IOCTL Fallback)");
+        LOG_INFO("Pipeline Target: [MapleDrv] (i225v.sys, 4-Lane SHM + FastIo, Zero Legacy IOCTL Fallback)");
     }
 
     // ---- 3. 根据模式宏分流执行加载流程（优先支持 VT 三合一单驱动内嵌加载与防重复加载检测） ----
@@ -2028,16 +2028,16 @@ int wmain(int argc, wchar_t *argv[])
             return 1;
         }
 
-        if (singleMode)
+        if (shmMode)
         {
-            LOG_INFO("Pipeline Mode: [SingleMode SCM] (Intel I225-V Miniport + 4-Lane SHM FastIo, Zero Fallback)");
+            LOG_INFO("Pipeline Mode: [MapleDrv SCM] (Intel I225-V Miniport + 4-Lane SHM FastIo, Zero Fallback)");
             ok = LoadDrvWskViaSCM(drvPath, SPOOF_I225_SERVICE_NAME, forceReload, nullptr, nullptr);
             if (ok)
             {
-                ok = VerifySingleModeShmHandshake(INVALID_HANDLE_VALUE, true);
+                ok = VerifyShmHandshake(INVALID_HANDLE_VALUE, true);
                 if (!ok)
                 {
-                    LOG_ERR("[SingleMode] Strict 4-Lane SHM handshake failed; rolling back i225v service...");
+                    LOG_ERR("[MapleDrv] Strict 4-Lane SHM handshake failed; rolling back i225v service...");
                     SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
                     if (hScm)
                     {

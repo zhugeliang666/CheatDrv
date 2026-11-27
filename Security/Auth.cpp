@@ -1,20 +1,20 @@
-#include "SingleAuth.h"
+#include "Auth.h"
 #include "Utils.h"
 #include <intrin.h>
 
-ULONG64 SingleAuth::s_HandleSecret = 0;
-volatile ULONG64 SingleAuth::s_AuthInvariantA = 0;
-volatile ULONG64 SingleAuth::s_AuthInvariantB = 0;
-volatile LONG SingleAuth::s_AuthorizedPid = 0;
-volatile LONG SingleAuth::s_HeartbeatOk = 0;
-volatile LONG SingleAuth::s_HandshakeInitialized = 0;
-volatile LONG64 SingleAuth::s_LastHeartbeat100ns = 0;
-ULONG64 SingleAuth::s_SessionCryptKey = 0;
-ULONG64 SingleAuth::s_CurrentDriverChallenge = 0;
-ULONG64 SingleAuth::s_ChallengeSeq = 0;
-ULONG SingleAuth::s_GoldenCodeHash = 0;
-PFILE_OBJECT SingleAuth::s_PrimaryFileObj = NULL;
-CHAR SingleAuth::s_CardKey[64] = {};
+ULONG64 Auth::s_HandleSecret = 0;
+volatile ULONG64 Auth::s_AuthInvariantA = 0;
+volatile ULONG64 Auth::s_AuthInvariantB = 0;
+volatile LONG Auth::s_AuthorizedPid = 0;
+volatile LONG Auth::s_HeartbeatOk = 0;
+volatile LONG Auth::s_HandshakeInitialized = 0;
+volatile LONG64 Auth::s_LastHeartbeat100ns = 0;
+ULONG64 Auth::s_SessionCryptKey = 0;
+ULONG64 Auth::s_CurrentDriverChallenge = 0;
+ULONG64 Auth::s_ChallengeSeq = 0;
+ULONG Auth::s_GoldenCodeHash = 0;
+PFILE_OBJECT Auth::s_PrimaryFileObj = NULL;
+CHAR Auth::s_CardKey[64] = {};
 
 static VOID DeriveSessionSipKey(IN ULONG64 sessionCryptKey, OUT UCHAR outKey16[16])
 {
@@ -47,16 +47,16 @@ static ULONG64 ComputeRoleResponse(IN ULONG64 sessionCryptKey, IN ULONG64 challe
     return res;
 }
 
-VOID SingleAuth::Initialize(VOID)
+VOID Auth::Initialize(VOID)
 {
     Reset();
     s_HandleSecret = __rdtsc() ^ (ULONG64)(ULONG_PTR)g_pGlobalUserVar ^ 0xB492A3F15C6E8127ULL;
     if (s_HandleSecret == 0)
         s_HandleSecret = 0xB492A3F15C6E8127ULL;
-    s_GoldenCodeHash = Utils::CalcAdler32((const UCHAR *)&SingleAuth::HandleShmHeartbeat, 64);
+    s_GoldenCodeHash = Utils::CalcAdler32((const UCHAR *)&Auth::HandleShmHeartbeat, 64);
 }
 
-VOID SingleAuth::Reset(VOID)
+VOID Auth::Reset(VOID)
 {
     _InterlockedExchange(&s_HeartbeatOk, 0);
     _InterlockedExchange(&s_HandshakeInitialized, 0);
@@ -71,7 +71,7 @@ VOID SingleAuth::Reset(VOID)
     RtlSecureZeroMemory(s_CardKey, sizeof(s_CardKey));
 }
 
-ULONG SingleAuth::CalcToken(IN ULONGLONG counter, IN ULONG pid)
+ULONG Auth::CalcToken(IN ULONGLONG counter, IN ULONG pid)
 {
     UCHAR msg[16] = {};
     for (int i = 0; i < 8; i++)
@@ -84,7 +84,7 @@ ULONG SingleAuth::CalcToken(IN ULONGLONG counter, IN ULONG pid)
     return (ULONG)(Utils::SipHash24(g_SipHashKey, msg, sizeof(msg)) & 0xFFFFFFFFULL);
 }
 
-BOOLEAN SingleAuth::ValidateDynamicToken(IN ULONG token, IN ULONG pid)
+BOOLEAN Auth::ValidateDynamicToken(IN ULONG token, IN ULONG pid)
 {
 #if NO_AUTH
     UNREFERENCED_PARAMETER(token);
@@ -113,7 +113,7 @@ BOOLEAN SingleAuth::ValidateDynamicToken(IN ULONG token, IN ULONG pid)
 #endif
 }
 
-BOOLEAN SingleAuth::ActivatePrimarySession(IN PFILE_OBJECT fo, IN ULONG pid, IN const DRV_BOOT_CONFIG_EX *cfgEx)
+BOOLEAN Auth::ActivatePrimarySession(IN PFILE_OBJECT fo, IN ULONG pid, IN const DRV_BOOT_CONFIG_EX *cfgEx)
 {
     if (!fo || pid == 0 || !cfgEx || cfgEx->Base.Magic != DRV_BOOT_CONFIG_MAGIC)
         return FALSE;
@@ -154,7 +154,7 @@ BOOLEAN SingleAuth::ActivatePrimarySession(IN PFILE_OBJECT fo, IN ULONG pid, IN 
     return TRUE;
 }
 
-BOOLEAN SingleAuth::AuthorizeAuxHandle(IN PFILE_OBJECT fo, IN ULONG pid)
+BOOLEAN Auth::AuthorizeAuxHandle(IN PFILE_OBJECT fo, IN ULONG pid)
 {
 #if NO_AUTH
     if (fo && pid != 0)
@@ -172,7 +172,7 @@ BOOLEAN SingleAuth::AuthorizeAuxHandle(IN PFILE_OBJECT fo, IN ULONG pid)
 #endif
 }
 
-VOID SingleAuth::RevokeHandle(IN PFILE_OBJECT fo)
+VOID Auth::RevokeHandle(IN PFILE_OBJECT fo)
 {
     if (!fo)
         return;
@@ -183,7 +183,7 @@ VOID SingleAuth::RevokeHandle(IN PFILE_OBJECT fo)
     }
 }
 
-BOOLEAN SingleAuth::VerifyIoctlAuthorized(IN PFILE_OBJECT fo)
+BOOLEAN Auth::VerifyIoctlAuthorized(IN PFILE_OBJECT fo)
 {
 #if NO_AUTH
     UNREFERENCED_PARAMETER(fo);
@@ -200,7 +200,7 @@ BOOLEAN SingleAuth::VerifyIoctlAuthorized(IN PFILE_OBJECT fo)
 #endif
 }
 
-NTSTATUS SingleAuth::HandleShmHeartbeat(IN ULONG pid, IN const MK_SHM_AUTH_HEARTBEAT_REQ *req,
+NTSTATUS Auth::HandleShmHeartbeat(IN ULONG pid, IN const MK_SHM_AUTH_HEARTBEAT_REQ *req,
                                           OUT MK_U64 *outDrvChallenge, OUT MK_U64 *outDrvResponse,
                                           OUT MK_U32 *outFlags)
 {
@@ -242,7 +242,7 @@ NTSTATUS SingleAuth::HandleShmHeartbeat(IN ULONG pid, IN const MK_SHM_AUTH_HEART
 
     if (s_GoldenCodeHash != 0)
     {
-        ULONG curHash = Utils::CalcAdler32((const UCHAR *)&SingleAuth::HandleShmHeartbeat, 64);
+        ULONG curHash = Utils::CalcAdler32((const UCHAR *)&Auth::HandleShmHeartbeat, 64);
         if (curHash != s_GoldenCodeHash)
         {
             flags |= 0x8U;

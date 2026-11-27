@@ -19,7 +19,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Main.cpp" />
-    <ClCompile Include="Core\SingleShm.cpp">
+    <ClCompile Include="Core\Shm.cpp">
       <Filter>Core</Filter>
     </ClCompile>
     <ClCompile Include="Core\SEHHandler.cpp">
@@ -31,7 +31,7 @@
     <ClCompile Include="Memory\LeechCoreEngine.cpp">
       <Filter>Memory</Filter>
     </ClCompile>
-    <ClCompile Include="Security\SingleAuth.cpp">
+    <ClCompile Include="Security\Auth.cpp">
       <Filter>Security</Filter>
     </ClCompile>
     <ClCompile Include="Security\Utils.cpp">
@@ -62,10 +62,10 @@
     <ClInclude Include="Core\MachenikeString.h">
       <Filter>Core</Filter>
     </ClInclude>
-    <ClInclude Include="Core\SingleShm.h">
+    <ClInclude Include="Core\Shm.h">
       <Filter>Core</Filter>
     </ClInclude>
-    <ClInclude Include="Core\SingleShmAbi.h">
+    <ClInclude Include="Core\ShmAbi.h">
       <Filter>Core</Filter>
     </ClInclude>
     <ClInclude Include="Core\StackSpoofConfig.h">
@@ -86,7 +86,7 @@
     <ClInclude Include="Security\DrvSecurity.h">
       <Filter>Security</Filter>
     </ClInclude>
-    <ClInclude Include="Security\SingleAuth.h">
+    <ClInclude Include="Security\Auth.h">
       <Filter>Security</Filter>
     </ClInclude>
     <ClInclude Include="Security\Utils.h">

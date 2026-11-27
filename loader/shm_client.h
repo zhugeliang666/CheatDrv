@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "../Core/SingleShmAbi.h"
+#include "../Core/ShmAbi.h"
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -9,7 +9,7 @@
 #define MK_LOADER_DEVICE_PATH L"\\\\?\\GLOBALROOT\\Device\\MsNetEndpoint"
 #endif
 
-// Loader 端共享内存通道 POD 上下文 (零堆动态容器成员，严格由 SingleShmClient 静态方法管理)
+// Loader 端共享内存通道 POD 上下文 (零堆动态容器成员，严格由 ShmClient 静态方法管理)
 struct MK_LOADER_SHM_CTX
 {
     HANDLE MainHandle;
@@ -24,8 +24,8 @@ struct MK_LOADER_SHM_CTX
     uint64_t LaneSeq[MK_SHM_LANE_COUNT];
 };
 
-// 纯静态类：SingleMode 4-Lane 共享内存 + FastIo 多核直通门铃客户端 (严格零降级、零旧 IOCTL 回退)
-class SingleShmClient
+// 纯静态类：MapleDrv 4-Lane 共享内存 + FastIo 多核直通门铃客户端 (严格零降级、零旧 IOCTL 回退)
+class ShmClient
 {
   public:
     static inline uint32_t AlignUp8(uint32_t v) { return (v + 7U) & ~7U; }

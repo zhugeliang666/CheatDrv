@@ -1,12 +1,12 @@
 #pragma once
 #include "Common.h"
-#include "SingleShmAbi.h"
+#include "ShmAbi.h"
 
 // ============================================================
-// SingleAuth: SingleMode 独立零耦合内核鉴权与共享内存挑战心跳类
+// Auth: MapleDrv 独立零耦合内核鉴权与共享内存挑战心跳类
 // 严格遵循 ADR-0030 (纯静态类) 与 ADR-0034 (100% Zero-IAT)
 // ============================================================
-class SingleAuth
+class Auth
 {
   public:
     static constexpr ULONG64 kAuthInvariantMagic = 0x6D70323032364155ULL; // 'mp2026AU'
