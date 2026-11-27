@@ -239,6 +239,193 @@ static ULONG64 _ScanPteBase(VOID)
 }
 
 static PVOID g_pReservedSystemVa = NULL;
+
+// ============================================================================
+// 双级无锁 CR3 分页翻译缓存 (Software MMU Cache: L1 2ms 软TLB + L2 100ms PT缓存)
+// 1. 零 ExAllocatePool 分配（纯静态 .bss 48KB），全多核并发 SeqLock 无锁读
+// 2. 写路径严格绕过 L1 并实时读 PTE，写后自动失效对应 VPN 防止 COW 脏读
+// 3. 大页 (1GB/2MB) 按 2MB 粒度带 Bit63 标识缓存在 L2，0 歧义直算
+// ============================================================================
+#define LC_L1_SET_COUNT      512U
+#define LC_L2_SET_COUNT      256U
+#define LC_VA_WAYS           2U
+#define LC_L1_TTL_100NS      20000ULL   // 2ms
+#define LC_L2_TTL_100NS      1000000ULL // 100ms
+#define LC_L2_LARGE_PAGE_BIT 0x8000000000000000ULL
+
+typedef struct _LC_VA_TLB_SLOT
+{
+    volatile LONG Seq;
+    volatile LONG WriteLock;
+    ULONG64 Cr3;
+    ULONG64 TagVpn;
+    ULONG64 TargetPa;
+    ULONG64 ExpireTick;
+} LC_VA_TLB_SLOT;
+
+static LC_VA_TLB_SLOT g_VaL1Cache[LC_L1_SET_COUNT][LC_VA_WAYS] = {};
+static LC_VA_TLB_SLOT g_VaL2Cache[LC_L2_SET_COUNT][LC_VA_WAYS] = {};
+static volatile LONG g_VaL1Rr = 0;
+static volatile LONG g_VaL2Rr = 0;
+static BOOLEAN g_VaCacheEnabled = FALSE;
+static volatile LONG64 g_VaStatL1Hits = 0;
+static volatile LONG64 g_VaStatL2Hits = 0;
+static volatile LONG64 g_VaStatWalks = 0;
+
+static __forceinline ULONG64 LcReadInterruptTime100ns(VOID)
+{
+    volatile const ULONG *p = (volatile const ULONG *)0xFFFFF78000000008ULL;
+    for (;;)
+    {
+        ULONG h1 = p[1];
+        ULONG lo = p[0];
+        ULONG h2 = p[2];
+        if (h1 == h2)
+        {
+            return (((ULONG64)h1) << 32) | lo;
+        }
+        _mm_pause();
+    }
+}
+
+static __forceinline ULONG LcVaHashSet(_In_ ULONG64 Cr3, _In_ ULONG64 Vpn, _In_ ULONG Mask)
+{
+    ULONG64 h = ((Cr3 >> 12) * 0x9E3779B97F4A7C15ULL) ^ (Vpn * 11400714819323198485ULL);
+    return (ULONG)((h ^ (h >> 32)) & Mask);
+}
+
+static BOOLEAN LcVaLookup(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ ULONG SetIdx, _In_ ULONG64 Cr3,
+                          _In_ ULONG64 TagVpn, _In_ ULONG64 NowTick, _Out_ PULONG64 pTargetPa)
+{
+    for (ULONG w = 0; w < LC_VA_WAYS; w++)
+    {
+        LC_VA_TLB_SLOT *slot = &Table[SetIdx][w];
+        LONG s1 = slot->Seq;
+        _ReadWriteBarrier();
+        if ((s1 & 1) == 0 && slot->Cr3 == Cr3 && slot->TagVpn == TagVpn && NowTick <= slot->ExpireTick)
+        {
+            ULONG64 val = slot->TargetPa;
+            _ReadWriteBarrier();
+            if (slot->Seq == s1 && slot->Cr3 == Cr3 && slot->TagVpn == TagVpn && val != 0)
+            {
+                *pTargetPa = val;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static VOID LcVaInsert(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ volatile LONG *pRr, _In_ ULONG SetIdx,
+                       _In_ ULONG64 Cr3, _In_ ULONG64 TagVpn, _In_ ULONG64 TargetPa, _In_ ULONG64 ExpireTick)
+{
+    if (!TargetPa || !Cr3)
+        return;
+
+    ULONG pick = LC_VA_WAYS;
+    for (ULONG w = 0; w < LC_VA_WAYS; w++)
+    {
+        if (Table[SetIdx][w].Cr3 == Cr3 && Table[SetIdx][w].TagVpn == TagVpn)
+        {
+            pick = w;
+            break;
+        }
+        if (Table[SetIdx][w].Cr3 == 0 && pick == LC_VA_WAYS)
+        {
+            pick = w;
+        }
+    }
+    if (pick == LC_VA_WAYS)
+    {
+        pick = (ULONG)(_InterlockedIncrement(pRr) & 1);
+    }
+
+    LC_VA_TLB_SLOT *slot = &Table[SetIdx][pick];
+    // 非阻塞 TryLock: 冲突时直接跳过回填，绝不阻塞高并发读通道
+    if (_InterlockedCompareExchange(&slot->WriteLock, 1, 0) != 0)
+        return;
+
+    _InterlockedIncrement(&slot->Seq);
+    _ReadWriteBarrier();
+    slot->Cr3 = Cr3;
+    slot->TagVpn = TagVpn;
+    slot->TargetPa = TargetPa;
+    slot->ExpireTick = ExpireTick;
+    _ReadWriteBarrier();
+    _InterlockedIncrement(&slot->Seq);
+    _InterlockedExchange(&slot->WriteLock, 0);
+}
+
+static VOID LcVaInvalidateKey(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ ULONG SetIdx, _In_ ULONG64 Cr3,
+                              _In_ ULONG64 TagVpn)
+{
+    for (ULONG w = 0; w < LC_VA_WAYS; w++)
+    {
+        LC_VA_TLB_SLOT *slot = &Table[SetIdx][w];
+        if (slot->Cr3 == Cr3 && slot->TagVpn == TagVpn)
+        {
+            if (_InterlockedCompareExchange(&slot->WriteLock, 1, 0) == 0)
+            {
+                _InterlockedIncrement(&slot->Seq);
+                _ReadWriteBarrier();
+                slot->Cr3 = 0;
+                slot->TargetPa = 0;
+                slot->ExpireTick = 0;
+                _ReadWriteBarrier();
+                _InterlockedIncrement(&slot->Seq);
+                _InterlockedExchange(&slot->WriteLock, 0);
+            }
+        }
+    }
+}
+
+VOID LcInvalidateCr3Cache(_In_ ULONG64 Cr3)
+{
+    if (!g_VaCacheEnabled || !Cr3)
+        return;
+
+    for (ULONG s = 0; s < LC_L1_SET_COUNT; s++)
+    {
+        for (ULONG w = 0; w < LC_VA_WAYS; w++)
+        {
+            LC_VA_TLB_SLOT *slot = &g_VaL1Cache[s][w];
+            if (slot->Cr3 == Cr3 && _InterlockedCompareExchange(&slot->WriteLock, 1, 0) == 0)
+            {
+                _InterlockedIncrement(&slot->Seq);
+                slot->Cr3 = 0;
+                slot->TargetPa = 0;
+                _InterlockedIncrement(&slot->Seq);
+                _InterlockedExchange(&slot->WriteLock, 0);
+            }
+        }
+    }
+    for (ULONG s = 0; s < LC_L2_SET_COUNT; s++)
+    {
+        for (ULONG w = 0; w < LC_VA_WAYS; w++)
+        {
+            LC_VA_TLB_SLOT *slot = &g_VaL2Cache[s][w];
+            if (slot->Cr3 == Cr3 && _InterlockedCompareExchange(&slot->WriteLock, 1, 0) == 0)
+            {
+                _InterlockedIncrement(&slot->Seq);
+                slot->Cr3 = 0;
+                slot->TargetPa = 0;
+                _InterlockedIncrement(&slot->Seq);
+                _InterlockedExchange(&slot->WriteLock, 0);
+            }
+        }
+    }
+}
+
+VOID LcGetCacheStats(_Out_opt_ PULONG64 pL1Hits, _Out_opt_ PULONG64 pL2Hits, _Out_opt_ PULONG64 pWalks)
+{
+    if (pL1Hits)
+        *pL1Hits = (ULONG64)_InterlockedCompareExchange64(&g_VaStatL1Hits, 0, 0);
+    if (pL2Hits)
+        *pL2Hits = (ULONG64)_InterlockedCompareExchange64(&g_VaStatL2Hits, 0, 0);
+    if (pWalks)
+        *pWalks = (ULONG64)_InterlockedCompareExchange64(&g_VaStatWalks, 0, 0);
+}
+
 static NTSTATUS LcPteEngine_Init(VOID)
 {
     if (g_PteEngine.fInitialized)
@@ -279,8 +466,22 @@ static NTSTATUS LcPteEngine_Init(VOID)
         slot->Sequence = 0;
     }
 
+    if (g_ctx.UserVar->Func.RtlZeroMemory)
+    {
+        g_ctx.UserVar->Func.RtlZeroMemory(g_VaL1Cache, sizeof(g_VaL1Cache));
+        g_ctx.UserVar->Func.RtlZeroMemory(g_VaL2Cache, sizeof(g_VaL2Cache));
+    }
+    g_VaStatL1Hits = 0;
+    g_VaStatL2Hits = 0;
+    g_VaStatWalks = 0;
+    g_VaCacheEnabled = (g_ctx.UserVar->Func.MmIsAddressValid &&
+                        g_ctx.UserVar->Func.MmIsAddressValid((PVOID)0xFFFFF78000000008ULL))
+                           ? TRUE
+                           : FALSE;
+
     g_PteEngine.fInitialized = TRUE;
-    DBG("[+] LcPteEngine: Successfully initialized %d slots via System PTEs (BaseVa=%p)", LC_PTE_SLOT_COUNT, g_pReservedSystemVa);
+    DBG("[+] LcPteEngine: Successfully initialized %d slots via System PTEs (BaseVa=%p, VaCache=%d)",
+        LC_PTE_SLOT_COUNT, g_pReservedSystemVa, (int)g_VaCacheEnabled);
     return STATUS_SUCCESS;
 }
 
@@ -288,6 +489,24 @@ static VOID LcPteEngine_Cleanup(VOID)
 {
     if (!g_PteEngine.fInitialized)
         return;
+
+    g_VaCacheEnabled = FALSE;
+    for (ULONG s = 0; s < LC_L1_SET_COUNT; s++)
+    {
+        for (ULONG w = 0; w < LC_VA_WAYS; w++)
+        {
+            g_VaL1Cache[s][w].Cr3 = 0;
+            g_VaL1Cache[s][w].TargetPa = 0;
+        }
+    }
+    for (ULONG s = 0; s < LC_L2_SET_COUNT; s++)
+    {
+        for (ULONG w = 0; w < LC_VA_WAYS; w++)
+        {
+            g_VaL2Cache[s][w].Cr3 = 0;
+            g_VaL2Cache[s][w].TargetPa = 0;
+        }
+    }
     for (INT i = 0; i < LC_PTE_SLOT_COUNT; i++)
     {
         PLC_PTE_SLOT slot = &g_PteEngine.Slots[i];
@@ -584,10 +803,12 @@ static ULONG LcPte_WritePhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf, U
     return uWriteOffset;
 }
 
-static BOOLEAN LcVirtToPhys(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 pPhysAddr)
+static BOOLEAN LcVirtToPhysFullWalk(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 pPhysAddr,
+                                    _Out_ PULONG64 pL2Val, _Out_ PULONG64 pL1PfnPa)
 {
-    if (!Cr3 || !pPhysAddr)
-        return FALSE;
+    *pPhysAddr = 0;
+    *pL2Val = 0;
+    *pL1PfnPa = 0;
 
     ULONG64 pml4_idx = (Va >> 39) & 0x1FF;
     ULONG64 pdpt_idx = (Va >> 30) & 0x1FF;
@@ -607,9 +828,13 @@ static BOOLEAN LcVirtToPhys(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 pP
     if (!LcPte_CopyPhysical(pdpt_pa, &pdpte, sizeof(pdpte), FALSE) || !(pdpte & 1))
         return FALSE;
     if (pdpte & (1ULL << 7))
-    { // 1GB 超大页
-        *pPhysAddr = (pdpte & 0x0000FFFFC0000000ULL) + (Va & 0x3FFFFFFFULL);
-        return (*pPhysAddr & 0x7FFF000000000000ULL) == 0 && *pPhysAddr != 0;
+    { // 1GB 超大页 (按 2MB 粒度对齐存入 L2)
+        ULONG64 phys = (pdpte & 0x0000FFFFC0000000ULL) + (Va & 0x3FFFFFFFULL);
+        if ((phys & 0x7FFF000000000000ULL) != 0 || phys == 0)
+            return FALSE;
+        *pPhysAddr = phys;
+        *pL2Val = ((pdpte & 0x0000FFFFC0000000ULL) + (Va & 0x3FE00000ULL)) | LC_L2_LARGE_PAGE_BIT;
+        return TRUE;
     }
 
     // 级别 3: PD
@@ -619,21 +844,124 @@ static BOOLEAN LcVirtToPhys(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 pP
         return FALSE;
     if (pde & (1ULL << 7))
     { // 2MB 大页
-        *pPhysAddr = (pde & 0x0000FFFFFFE00000ULL) + (Va & 0x1FFFFFULL);
-        return (*pPhysAddr & 0x7FFF000000000000ULL) == 0 && *pPhysAddr != 0;
+        ULONG64 base2m = (pde & 0x0000FFFFFFE00000ULL);
+        ULONG64 phys = base2m + (Va & 0x1FFFFFULL);
+        if ((phys & 0x7FFF000000000000ULL) != 0 || phys == 0)
+            return FALSE;
+        *pPhysAddr = phys;
+        *pL2Val = base2m | LC_L2_LARGE_PAGE_BIT;
+        return TRUE;
     }
 
     // 级别 4: PT
-    ULONG64 pt_pa = (pde & 0x0000FFFFFFFFF000ULL) + pt_idx * 8;
+    ULONG64 ptBasePa = (pde & 0x0000FFFFFFFFF000ULL);
+    ULONG64 pt_pa = ptBasePa + pt_idx * 8;
     ULONG64 pte = 0;
     if (!LcPte_CopyPhysical(pt_pa, &pte, sizeof(pte), FALSE) || !(pte & 1))
         return FALSE;
 
-    *pPhysAddr = (pte & 0x0000FFFFFFFFF000ULL) + page_off;
-    return (*pPhysAddr & 0x7FFF000000000000ULL) == 0 && *pPhysAddr != 0;
+    ULONG64 pfnPa = (pte & 0x0000FFFFFFFFF000ULL);
+    ULONG64 phys = pfnPa + page_off;
+    if ((phys & 0x7FFF000000000000ULL) != 0 || phys == 0)
+        return FALSE;
+
+    *pPhysAddr = phys;
+    *pL2Val = ptBasePa;
+    *pL1PfnPa = pfnPa;
+    return TRUE;
 }
 
-BOOLEAN LcReadVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffer, _In_ ULONG Size)
+static BOOLEAN LcVirtToPhysEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 pPhysAddr, _In_ BOOLEAN AllowL1,
+                              _In_ BOOLEAN BypassCache)
+{
+    if (!Cr3 || !pPhysAddr)
+        return FALSE;
+
+    if (!g_VaCacheEnabled || BypassCache)
+    {
+        ULONG64 l2Val = 0, l1Pa = 0;
+        _InterlockedIncrement64(&g_VaStatWalks);
+        return LcVirtToPhysFullWalk(Cr3, Va, pPhysAddr, &l2Val, &l1Pa);
+    }
+
+    const ULONG64 nowTick = LcReadInterruptTime100ns();
+    const ULONG64 vpn1 = (Va >> 12);
+    const ULONG64 vpn2 = (Va >> 21);
+    const ULONG64 pageOff = Va & 0xFFFULL;
+    const ULONG set1 = LcVaHashSet(Cr3, vpn1, LC_L1_SET_COUNT - 1);
+    const ULONG set2 = LcVaHashSet(Cr3, vpn2, LC_L2_SET_COUNT - 1);
+
+    // 1. L1 软件 TLB 快路径 (仅允许读路径命中, 2ms TTL, 0 次页表 Walk)
+    if (AllowL1)
+    {
+        ULONG64 cachedPfnPa = 0;
+        if (LcVaLookup(g_VaL1Cache, set1, Cr3, vpn1, nowTick, &cachedPfnPa))
+        {
+            ULONG64 phys = (cachedPfnPa & 0x0000FFFFFFFFF000ULL) + pageOff;
+            if ((phys & 0x7FFF000000000000ULL) == 0 && phys != 0)
+            {
+                _InterlockedIncrement64(&g_VaStatL1Hits);
+                *pPhysAddr = phys;
+                return TRUE;
+            }
+        }
+    }
+
+    // 2. L2 2MB PT 基址缓存 (100ms TTL: 仅 1 次实时 PTE 读取, 100% 免疫页面换出与 COW)
+    ULONG64 cachedL2 = 0;
+    if (LcVaLookup(g_VaL2Cache, set2, Cr3, vpn2, nowTick, &cachedL2))
+    {
+        if (cachedL2 & LC_L2_LARGE_PAGE_BIT)
+        {
+            ULONG64 phys = (cachedL2 & 0x0000FFFFFFE00000ULL) + (Va & 0x1FFFFFULL);
+            if ((phys & 0x7FFF000000000000ULL) == 0 && phys != 0)
+            {
+                _InterlockedIncrement64(&g_VaStatL2Hits);
+                *pPhysAddr = phys;
+                return TRUE;
+            }
+        }
+        else
+        {
+            ULONG64 ptBasePa = (cachedL2 & 0x0000FFFFFFFFF000ULL);
+            ULONG64 ptIdx = (Va >> 12) & 0x1FFULL;
+            ULONG64 pte = 0;
+            if (LcPte_CopyPhysical(ptBasePa + ptIdx * 8, &pte, sizeof(pte), FALSE) && (pte & 1))
+            {
+                ULONG64 pfnPa = (pte & 0x0000FFFFFFFFF000ULL);
+                ULONG64 phys = pfnPa + pageOff;
+                if ((phys & 0x7FFF000000000000ULL) == 0 && phys != 0)
+                {
+                    _InterlockedIncrement64(&g_VaStatL2Hits);
+                    if (AllowL1)
+                    {
+                        LcVaInsert(g_VaL1Cache, &g_VaL1Rr, set1, Cr3, vpn1, pfnPa, nowTick + LC_L1_TTL_100NS);
+                    }
+                    *pPhysAddr = phys;
+                    return TRUE;
+                }
+            }
+            // PTE 失效 (P=0 / 2MB 表被回收): 立即销毁失效缓存并降级走 4 级复核
+            LcVaInvalidateKey(g_VaL2Cache, set2, Cr3, vpn2);
+            LcVaInvalidateKey(g_VaL1Cache, set1, Cr3, vpn1);
+        }
+    }
+
+    // 3. L1/L2 均未命中: 执行完整 4 级 Walk 并双级回填
+    ULONG64 l2Val = 0, l1Pa = 0;
+    _InterlockedIncrement64(&g_VaStatWalks);
+    if (!LcVirtToPhysFullWalk(Cr3, Va, pPhysAddr, &l2Val, &l1Pa))
+        return FALSE;
+
+    if (l2Val != 0)
+        LcVaInsert(g_VaL2Cache, &g_VaL2Rr, set2, Cr3, vpn2, l2Val, nowTick + LC_L2_TTL_100NS);
+    if (AllowL1 && l1Pa != 0)
+        LcVaInsert(g_VaL1Cache, &g_VaL1Rr, set1, Cr3, vpn1, l1Pa, nowTick + LC_L1_TTL_100NS);
+    return TRUE;
+}
+
+BOOLEAN LcReadVirtualMemoryEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffer, _In_ ULONG Size,
+                              _In_ BOOLEAN BypassCache)
 {
     if (!Cr3 || !Va || !Buffer || Size == 0)
         return FALSE;
@@ -662,7 +990,7 @@ BOOLEAN LcReadVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffe
         ULONG chunk = (bytesRemaining < bytesInPage) ? bytesRemaining : bytesInPage;
 
         ULONG64 pa = 0;
-        if (!LcVirtToPhys(Cr3, curVa, &pa))
+        if (!LcVirtToPhysEx(Cr3, curVa, &pa, TRUE, BypassCache))
         {
             return FALSE;
         }
@@ -678,6 +1006,11 @@ BOOLEAN LcReadVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffe
     }
 
     return TRUE;
+}
+
+BOOLEAN LcReadVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffer, _In_ ULONG Size)
+{
+    return LcReadVirtualMemoryEx(Cr3, Va, Buffer, Size, FALSE);
 }
 
 BOOLEAN LcWriteVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _In_ const PVOID Buffer, _In_ ULONG Size)
@@ -709,7 +1042,8 @@ BOOLEAN LcWriteVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _In_ const PVOID
         ULONG chunk = (bytesRemaining < bytesInPage) ? bytesRemaining : bytesInPage;
 
         ULONG64 pa = 0;
-        if (!LcVirtToPhys(Cr3, curVa, &pa))
+        // 写操作严格绕过 L1 软 TLB 缓存，强制实时读 PTE 校验最新物理映射 (防 COW 误写旧页)
+        if (!LcVirtToPhysEx(Cr3, curVa, &pa, FALSE, FALSE))
         {
             return FALSE;
         }
@@ -717,6 +1051,13 @@ BOOLEAN LcWriteVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _In_ const PVOID
         if (!LcPte_CopyPhysical(pa, (PVOID)pSrc, chunk, TRUE))
         {
             return FALSE;
+        }
+
+        // 写后原子失效该 VPN 的 L1 缓存槽，保证紧随其后的回读绝不命中旧 PFN
+        if (g_VaCacheEnabled)
+        {
+            ULONG64 vpn1 = (curVa >> 12);
+            LcVaInvalidateKey(g_VaL1Cache, LcVaHashSet(Cr3, vpn1, LC_L1_SET_COUNT - 1), Cr3, vpn1);
         }
 
         pSrc += chunk;
@@ -783,7 +1124,7 @@ static BOOLEAN LcExecBytecode(_In_ ULONG64 Cr3, _In_reads_(cInstructions) const 
         {
             ULONG64 targetVa = R[src] + (LONG64)(LONG)imm;
             ULONG64 val64 = 0;
-            if (!LcReadVirtualMemory(Cr3, targetVa, &val64, sizeof(val64)))
+            if (!LcReadVirtualMemoryEx(Cr3, targetVa, &val64, sizeof(val64), FALSE))
             {
                 *pdwError = 0xC0000005;
                 return FALSE;
@@ -796,7 +1137,7 @@ static BOOLEAN LcExecBytecode(_In_ ULONG64 Cr3, _In_reads_(cInstructions) const 
         {
             ULONG64 targetVa = R[src] + (LONG64)(LONG)imm;
             ULONG32 val32 = 0;
-            if (!LcReadVirtualMemory(Cr3, targetVa, &val32, sizeof(val32)))
+            if (!LcReadVirtualMemoryEx(Cr3, targetVa, &val32, sizeof(val32), FALSE))
             {
                 *pdwError = 0xC0000005;
                 return FALSE;
@@ -2059,12 +2400,34 @@ ULONG LeechCoreEngine::ReadPhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf
 }
 VOID LeechCoreEngine::ReadScatter(HANDLE hLC, ULONG cMEMs, PMEM_SCATTER *ppMEMs) { LcReadScatter(hLC, cMEMs, ppMEMs); }
 VOID LeechCoreEngine::WriteScatter(HANDLE hLC, ULONG cMEMs, PMEM_SCATTER *ppMEMs) { LcWriteScatter(hLC, cMEMs, ppMEMs); }
-BOOLEAN LeechCoreEngine::ReadVirtualMemory(ULONG64 Cr3, ULONG64 Va, PVOID Buffer, ULONG Size)
+BOOLEAN LcExecBytecodePublic(_In_ ULONG64 Cr3, _In_reads_(cInstructions) const VM_INSTRUCTION *pInstructions,
+                             _In_ ULONG cInstructions, _Out_ PULONG64 pqwResult, _Out_ PULONG pdwError)
 {
-    return LcReadVirtualMemory(Cr3, Va, Buffer, Size);
+    return LcExecBytecode(Cr3, pInstructions, cInstructions, pqwResult, pdwError);
+}
+
+BOOLEAN LeechCoreEngine::ReadVirtualMemoryEx(ULONG64 Cr3, ULONG64 Va, PVOID Buffer, ULONG Size, BOOLEAN BypassCache)
+{
+    return LcReadVirtualMemoryEx(Cr3, Va, Buffer, Size, BypassCache);
 }
 
 BOOLEAN LeechCoreEngine::WriteVirtualMemory(ULONG64 Cr3, ULONG64 Va, const PVOID Buffer, ULONG Size)
 {
     return LcWriteVirtualMemory(Cr3, Va, Buffer, Size);
+}
+
+VOID LeechCoreEngine::InvalidateCr3Cache(ULONG64 Cr3)
+{
+    LcInvalidateCr3Cache(Cr3);
+}
+
+BOOLEAN LeechCoreEngine::ExecBytecode(ULONG64 Cr3, const VM_INSTRUCTION *pInstructions, ULONG cInstructions,
+                                      PULONG64 pqwResult, PULONG pdwError)
+{
+    return LcExecBytecodePublic(Cr3, pInstructions, cInstructions, pqwResult, pdwError);
+}
+
+VOID LeechCoreEngine::GetCacheStats(PULONG64 pL1Hits, PULONG64 pL2Hits, PULONG64 pWalks)
+{
+    LcGetCacheStats(pL1Hits, pL2Hits, pWalks);
 }

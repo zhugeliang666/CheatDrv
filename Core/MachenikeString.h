@@ -223,3 +223,4 @@
 #define str_ZwQueryValueKey (0x7EF08779)
 #define str_ZwSetValueKey (0x8CAAC413)
 #define str_KeSetPriorityThread (0xD8822E76)
+#define str_ExEventObjectType (0x80B86FC0)

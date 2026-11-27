@@ -416,7 +416,7 @@ if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     default_test = os.path.join(base_dir, "bin", "vt", "VtHypervisor.sys")
     default_payload = os.path.join(base_dir, "bin", "vt", "VtResidentPayload.sys")
-    default_machenike = os.path.join(base_dir, "bin", "mswsk.sys")
+    default_machenike = os.path.join(base_dir, "bin", "i225v.sys")
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--test", default=default_test)
@@ -427,7 +427,7 @@ if __name__ == "__main__":
     # 严禁任何回退降级，必须严格存在且为有效 PE 映像
     validate_input_image(args.test, "VtHypervisor")
     validate_input_image(args.payload, "VtResidentPayload")
-    validate_input_image(args.machenike, "Machenike/mswsk")
+    validate_input_image(args.machenike, "Machenike/i225v")
 
     out_hypervisor_h = os.path.join(base_dir, "vt", "VtBootstrapDriver", "common", "hypervisor_payload.h")
     out_payload_h = os.path.join(base_dir, "vt", "VtBootstrapDriver", "common", "resident_payload.h")

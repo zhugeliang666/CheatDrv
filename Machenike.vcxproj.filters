@@ -34,6 +34,9 @@
     <ClCompile Include="SingleMode\SingleMain.cpp">
       <Filter>SingleMode</Filter>
     </ClCompile>
+    <ClCompile Include="SingleMode\SingleShm.cpp">
+      <Filter>SingleMode</Filter>
+    </ClCompile>
     <ClCompile Include="Input\KeyboardInput.cpp">
       <Filter>Input</Filter>
     </ClCompile>

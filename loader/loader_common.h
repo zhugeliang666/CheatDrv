@@ -173,12 +173,21 @@ typedef struct _DRV_USER_PAYLOAD_ANCHOR
 #endif
 
 // ============================================================
-// 通信传输模式 (TCP / UDP / USB) 开关配置
-// 1 = 编译并启用 TCP / UDP / USB 模式选择、参数解析与交互式配置
-// 0 = 关闭相关传输模式代码编译（免网络/免USB模式）
+// 通信传输模式 (TCP / UDP / USB) 与 VT 框架开关配置
+// SINGLE_MODE 编译下强制剥离传输层、微信测试与 VT 框架，专精精简驱动加载 + 4-Lane SHM FastIo 通讯
 // ============================================================
+#ifdef SINGLE_MODE
+#ifndef ENABLE_TRANSPORT_MODES
+#define ENABLE_TRANSPORT_MODES 0
+#endif
+#ifndef ENABLE_VT_FRAMEWORK
+#define ENABLE_VT_FRAMEWORK 0
+#endif
+#endif
+
 #ifndef ENABLE_TRANSPORT_MODES
 #define ENABLE_TRANSPORT_MODES 1
+#endif
 
 // ============================================================
 // 全局 VT (VMX-Root Hypervisor) 框架加载与一键迁移开关
@@ -190,7 +199,6 @@ typedef struct _DRV_USER_PAYLOAD_ANCHOR
 #endif
 #ifndef MK_ENABLE_VT_FRAMEWORK
 #define MK_ENABLE_VT_FRAMEWORK ENABLE_VT_FRAMEWORK
-#endif
 #endif
 
 // ============================================================

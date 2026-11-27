@@ -1,11 +1,12 @@
 ﻿// ============================================================
-// main.cpp — mswsk 内存加载器主程序
+// main.cpp — i225v / Machenike 加载器主程序 (支持 Release / SingleMode 双模式)
 //
 // 功能：
 //   1. 检查管理员权限
-//   2. 调用 LoadDrvWsk() 执行 WHQL default 分支注入
-//   3. 错误处理与日志输出
+//   2. SCM / VT 驱动加载，SingleMode 下接入 4-Lane SHM + FastIo 零降级通讯验证
+//   3. 输入 / 窗口置顶 / SHM 页表缓存端到端诊断测试
 #include "loader_common.h"
+#include "single_shm_client.h"
 #if ENABLE_VT_FRAMEWORK
 #include "vt_loader.h"
 #endif
@@ -22,6 +23,10 @@
 #endif
 
 #include <cstdio>
+
+#ifndef DEFAULT_TEST_SESSION_TOKEN
+#define DEFAULT_TEST_SESSION_TOKEN 0x8899AABBCCDDEEFFULL
+#endif
 
 // Final integration profile: the VT runtime must pass its backend-aware
 // validation before the embedded Machenike image is started.
@@ -86,6 +91,7 @@ static bool ElevateAndRestart(int argc, wchar_t *argv[])
     return true;
 }
 
+#if !defined(SINGLE_MODE)
 // ---- 触发驱动内核异常上报测试 ----
 static bool TestTriggerDriverReport(const char *targetUrl)
 {
@@ -163,6 +169,15 @@ static bool TestTriggerDriverReport(const char *targetUrl)
     printf("=======================================================\n\n");
     return true;
 }
+#endif // !SINGLE_MODE
+
+static HANDLE OpenTargetDriverDevice(bool singleModeActive, const DRV_BOOT_CONFIG_EX *cfgEx)
+{
+    if (singleModeActive)
+        return SingleShmClient::OpenRawDevice();
+    return OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, 10, 100, cfgEx);
+}
 
 #include <winioctl.h>
 
@@ -217,6 +232,214 @@ typedef struct _MK_SET_WINDOW_TOPMOST_REQ
 #pragma pack(pop)
 static_assert(sizeof(MK_SET_WINDOW_TOPMOST_REQ) == 24, "MK_SET_WINDOW_TOPMOST_REQ ABI mismatch");
 #endif
+
+#ifndef IOCTL_MK_SEND_MOUSE
+#define IOCTL_MK_SEND_MOUSE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x912, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#pragma pack(push, 8)
+typedef struct _MK_MOUSE_INPUT_REQ
+{
+    LONG   LastX;
+    LONG   LastY;
+    USHORT Flags;
+    USHORT ButtonFlags;
+    USHORT ButtonData;
+    USHORT UnitId;
+    ULONG  HoldMs;
+    ULONG  ExtraInformation;
+} MK_MOUSE_INPUT_REQ, *PMK_MOUSE_INPUT_REQ;
+#pragma pack(pop)
+static_assert(sizeof(MK_MOUSE_INPUT_REQ) == 24, "MK_MOUSE_INPUT_REQ ABI mismatch");
+#endif
+
+static bool VerifySingleModeShmHandshake(HANDLE existingHandle, bool verbose)
+{
+    MK_LOADER_SHM_CTX ctx{};
+    if (!SingleShmClient::Open(&ctx, existingHandle, 0))
+    {
+        LOG_ERR("[SHM] 4-Lane SHM Register/Bind failed (old driver or unsupported IOCTL; zero-fallback abort).");
+        return false;
+    }
+
+    uint64_t cr3 = 0, secBase = 0;
+    const DWORD selfPid = GetCurrentProcessId();
+    if (!SingleShmClient::QueryCr3(&ctx, selfPid, &cr3, &secBase) || cr3 == 0 || secBase == 0)
+    {
+        LOG_ERR("[SHM] MK_SHM_OP_QUERY_CR3 failed for selfPid=%lu.", selfPid);
+        SingleShmClient::Close(&ctx);
+        return false;
+    }
+
+    uint16_t mz = 0;
+    uint64_t walkUs = 0;
+    if (!SingleShmClient::ReadVirt(&ctx, cr3, selfPid, secBase, &mz, sizeof(mz), MK_SHM_FLAG_BYPASS_CACHE, &walkUs) ||
+        mz != 0x5A4DU)
+    {
+        LOG_ERR("[SHM] MK_SHM_OP_READ_VIRT self MZ header check failed (mz=0x%04X).", mz);
+        SingleShmClient::Close(&ctx);
+        return false;
+    }
+
+    if (verbose)
+    {
+        uint64_t ops = 0, items = 0, l1 = 0, l2 = 0, walks = 0;
+        SingleShmClient::QueryStats(&ctx, &ops, &items, &l1, &l2, &walks);
+        LOG_OK("[SHM] 4-Lane FastIo handshake verified (PID=%lu, CR3=0x%llX, Base=0x%llX, MZ=0x%04X, Walk=%lluus, Ops=%llu, Walks=%llu).",
+               selfPid, cr3, secBase, mz, walkUs, ops, walks);
+    }
+
+    SingleShmClient::Close(&ctx);
+    return true;
+}
+
+static bool RunShmDiagnosticsTest(bool singleModeActive, uint64_t targetPid)
+{
+    printf("\n=======================================================\n");
+    printf(" [Test] SingleMode 4-Lane SHM + FastIo + PT-Cache Diagnostics\n");
+    printf("=======================================================\n");
+
+    DRV_BOOT_CONFIG_EX cfgEx = {};
+    cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
+    uint64_t k1 = DEFAULT_TEST_SESSION_TOKEN;
+    uint64_t k2 = ~DEFAULT_TEST_SESSION_TOKEN;
+    memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
+    memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
+
+    HANDLE hDev = OpenTargetDriverDevice(singleModeActive, &cfgEx);
+    if (hDev == INVALID_HANDLE_VALUE)
+    {
+        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, verify i225v SingleMode driver is loaded).", GetLastError());
+        return false;
+    }
+
+    MK_LOADER_SHM_CTX ctx{};
+    if (!SingleShmClient::Open(&ctx, hDev, 0))
+    {
+        LOG_ERR("[SHM] SingleShmClient::Open failed (strict SHM required, zero fallback).");
+        CloseHandle(hDev);
+        return false;
+    }
+    LOG_OK("[SHM] Registered 4-Lane SHM & bound 4 per-lane FastIo handles (Cookie=0x%llX, Total=%uB).",
+           ctx.Cookie, ctx.TotalBytes);
+
+    const uint64_t pid = (targetPid != 0) ? targetPid : static_cast<uint64_t>(GetCurrentProcessId());
+    uint64_t cr3 = 0, secBase = 0;
+    if (!SingleShmClient::QueryCr3(&ctx, pid, &cr3, &secBase) || cr3 == 0 || secBase == 0)
+    {
+        LOG_ERR("[SHM] QueryCr3 failed for PID=%llu.", pid);
+        SingleShmClient::Close(&ctx);
+        CloseHandle(hDev);
+        return false;
+    }
+    LOG_OK("[SHM] QueryCr3 PID=%llu -> CR3=0x%llX SectionBase=0x%llX", pid, cr3, secBase);
+
+    // 1. 强制绕过缓存 vs L1/L2 页表缓存命中对比读 PE 头
+    IMAGE_DOS_HEADER dos{};
+    uint64_t walkUs = 0;
+    if (!SingleShmClient::ReadVirt(&ctx, cr3, pid, secBase, &dos, sizeof(dos), MK_SHM_FLAG_BYPASS_CACHE, &walkUs) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE)
+    {
+        LOG_ERR("[SHM] Bypass-cache PE DOS read failed.");
+        SingleShmClient::Close(&ctx);
+        CloseHandle(hDev);
+        return false;
+    }
+
+    uint32_t ntSig = 0;
+    uint64_t cachedUs = 0;
+    for (int iter = 0; iter < 5; iter++)
+    {
+        if (!SingleShmClient::ReadVirt(&ctx, cr3, pid, secBase + static_cast<uint32_t>(dos.e_lfanew), &ntSig,
+                                       sizeof(ntSig), 0, &cachedUs) ||
+            ntSig != IMAGE_NT_SIGNATURE)
+        {
+            LOG_ERR("[SHM] Cached NT signature read failed (iter=%d, sig=0x%08X).", iter, ntSig);
+            SingleShmClient::Close(&ctx);
+            CloseHandle(hDev);
+            return false;
+        }
+    }
+    LOG_OK("[SHM] PE Header verified (e_lfanew=0x%X, NT=0x%08X, BypassWalk=%lluus, CachedFastIo=%lluus).",
+           dos.e_lfanew, ntSig, walkUs, cachedUs);
+
+    // 2. READ_BATCH 散列批读验证
+    MK_SHM_BATCH_ITEM bItems[2] = {
+        {secBase, 4u, 0u},
+        {secBase + static_cast<uint32_t>(dos.e_lfanew), 8u, 0u},
+    };
+    uint32_t bOk[2]{};
+    uint8_t bData[12]{};
+    if (!SingleShmClient::ReadBatch(&ctx, cr3, pid, bItems, 2u, bOk, bData, sizeof(bData)) || bOk[0] == 0 ||
+        bOk[1] == 0)
+    {
+        LOG_ERR("[SHM] MK_SHM_OP_READ_BATCH failed.");
+        SingleShmClient::Close(&ctx);
+        CloseHandle(hDev);
+        return false;
+    }
+    LOG_OK("[SHM] MK_SHM_OP_READ_BATCH 2/2 passed.");
+
+    // 3. 当目标为当前进程时：实测 WRITE_VIRT 后 L1 失效 + READ_CHAIN_BATCH 3 跳追踪 + 无等待鼠标移动
+    if (pid == static_cast<uint64_t>(GetCurrentProcessId()))
+    {
+        volatile uint64_t probeVal = 0x1122334455667788ULL;
+        const volatile uint64_t *p1 = &probeVal;
+        const volatile uint64_t **p2 = &p1;
+        const uint64_t expectedNew = 0xAABBCCDDEEFF0011ULL;
+        uint64_t readBack = 0;
+
+        // 先缓存读取让目标 VA 进入 L1
+        SingleShmClient::ReadVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &readBack, sizeof(readBack));
+        if (!SingleShmClient::WriteVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &expectedNew,
+                                        sizeof(expectedNew)) ||
+            !SingleShmClient::ReadVirt(&ctx, cr3, pid, reinterpret_cast<uint64_t>(&probeVal), &readBack,
+                                       sizeof(readBack)) ||
+            readBack != expectedNew)
+        {
+            LOG_ERR("[SHM] WriteVirt + L1-invalidation verification failed (got=0x%llX, want=0x%llX).",
+                    readBack, expectedNew);
+            SingleShmClient::Close(&ctx);
+            CloseHandle(hDev);
+            return false;
+        }
+
+        MK_SHM_CHAIN_ITEM cItem{};
+        cItem.BaseVa = reinterpret_cast<uint64_t>(&p2);
+        cItem.Depth = 3;
+        cItem.ReadSize = 8;
+        uint32_t cOk = 0;
+        uint64_t cOut = 0;
+        if (!SingleShmClient::ReadChainBatch(&ctx, cr3, pid, &cItem, 1u, &cOk, reinterpret_cast<uint8_t *>(&cOut),
+                                             sizeof(cOut)) ||
+            cOk == 0 || cOut != expectedNew)
+        {
+            LOG_ERR("[SHM] MK_SHM_OP_READ_CHAIN_BATCH 3-hop trace failed (ok=%u, val=0x%llX).", cOk, cOut);
+            SingleShmClient::Close(&ctx);
+            CloseHandle(hDev);
+            return false;
+        }
+        LOG_OK("[SHM] Write-Invalidation (0x%llX) & 3-Hop READ_CHAIN_BATCH passed.", cOut);
+
+        MK_MOUSE_INPUT_REQ mZero{};
+        if (!SingleShmClient::SendMouseNoWait(&ctx, &mZero))
+        {
+            LOG_ERR("[SHM] MK_SHM_OP_SEND_MOUSE_NOWAIT failed.");
+            SingleShmClient::Close(&ctx);
+            CloseHandle(hDev);
+            return false;
+        }
+        LOG_OK("[SHM] MK_SHM_OP_SEND_MOUSE_NOWAIT FastIo passed.");
+    }
+
+    uint64_t ops = 0, items = 0, l1 = 0, l2 = 0, walks = 0;
+    SingleShmClient::QueryStats(&ctx, &ops, &items, &l1, &l2, &walks);
+    LOG_OK("[SHM] Telemetry Stats: Ops=%llu, Items=%llu, L1Hits=%llu, L2Hits=%llu, FullWalks=%llu",
+           ops, items, l1, l2, walks);
+
+    SingleShmClient::Close(&ctx);
+    CloseHandle(hDev);
+    return true;
+}
 
 static bool ParseKeyToken(const char *tok, USHORT *outScanCode, USHORT *outExtFlags)
 {
@@ -311,10 +534,10 @@ static bool ParseKeyToken(const char *tok, USHORT *outScanCode, USHORT *outExtFl
     return true;
 }
 
-static bool RunKeyboardInputTest(bool interactive)
+static bool RunKeyboardInputTest(bool interactive, bool singleModeActive)
 {
     printf("\n=======================================================\n");
-    printf(" [Test] Driver-Level Keyboard Input IOCTL Test\n");
+    printf(" [Test] Driver-Level Keyboard Input Test (SHM FastIo + IOCTL)\n");
     printf("=======================================================\n");
 
     DRV_BOOT_CONFIG_EX cfgEx = {};
@@ -326,15 +549,27 @@ static bool RunKeyboardInputTest(bool interactive)
     memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
 
-    HANDLE hDevice = OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
-                                                FILE_SHARE_READ | FILE_SHARE_WRITE, 10, 100, &cfgEx);
+    HANDLE hDevice = OpenTargetDriverDevice(singleModeActive, &cfgEx);
     if (hDevice == INVALID_HANDLE_VALUE)
     {
-        LOG_ERR("OpenDriverDeviceCompatible failed (GLE=%lu, please verify SingleMode/Normal driver is loaded)",
+        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, please verify SingleMode/Normal driver is loaded)",
                 GetLastError());
         return false;
     }
     LOG_OK("Connected to driver device '%ls'.", MK_USER_DEVICE_NAME);
+
+    MK_LOADER_SHM_CTX shmCtx{};
+    const bool shmOk = SingleShmClient::Open(&shmCtx, hDevice, 0);
+    if (!shmOk && singleModeActive)
+    {
+        LOG_ERR("[SHM] 4-Lane SHM Register/Bind failed in SingleMode (strict zero-fallback).");
+        CloseHandle(hDevice);
+        return false;
+    }
+    if (shmOk)
+    {
+        LOG_OK("[SHM] Lane2 FastIo input channel ready (Cookie=0x%llX).", shmCtx.Cookie);
+    }
 
     while (true)
     {
@@ -410,56 +645,426 @@ static bool RunKeyboardInputTest(bool interactive)
         printf(" [*] Sending in 2 seconds (switch focus to Notepad/target window)...\n");
         Sleep(2000);
 
-        DWORD bytesReturned = 0;
-        BOOL ok = DeviceIoControl(hDevice, IOCTL_MK_SEND_KEY, &req, sizeof(req), nullptr, 0, &bytesReturned, nullptr);
-        if (ok)
+        BOOL ok = FALSE;
+        const bool useFastShmNoWait = shmOk && (req.HoldMs == 0) && ((req.Flags & MK_KEY_FLAG_CLICK) == 0);
+        if (useFastShmNoWait)
         {
-            LOG_OK("IOCTL_MK_SEND_KEY succeeded! (MakeCode=0x%02X Flags=0x%04X Mod=0x%02X HoldMs=%lu)",
-                   req.MakeCode, req.Flags, req.ModifierMask, req.HoldMs);
+            ok = SingleShmClient::SendKeyNoWait(&shmCtx, &req) ? TRUE : FALSE;
+            if (ok)
+            {
+                LOG_OK("SHM_SEND_KEY_NOWAIT (Lane2 FastIo) succeeded! (MakeCode=0x%02X Flags=0x%04X Mod=0x%02X)",
+                       req.MakeCode, req.Flags, req.ModifierMask);
+            }
+            else
+            {
+                LOG_ERR("SHM_SEND_KEY_NOWAIT (Lane2 FastIo) failed (GLE=%lu)", GetLastError());
+            }
         }
         else
         {
-            LOG_ERR("IOCTL_MK_SEND_KEY failed (GLE=%lu)", GetLastError());
+            DWORD bytesReturned = 0;
+            ok = DeviceIoControl(hDevice, IOCTL_MK_SEND_KEY, &req, sizeof(req), nullptr, 0, &bytesReturned, nullptr);
+            if (ok)
+            {
+                LOG_OK("IOCTL_MK_SEND_KEY succeeded! (MakeCode=0x%02X Flags=0x%04X Mod=0x%02X HoldMs=%lu)",
+                       req.MakeCode, req.Flags, req.ModifierMask, req.HoldMs);
+            }
+            else
+            {
+                LOG_ERR("IOCTL_MK_SEND_KEY failed (GLE=%lu)", GetLastError());
+            }
         }
 
         if (!interactive)
             break;
     }
 
+    if (shmOk)
+    {
+        SingleShmClient::Close(&shmCtx);
+    }
     CloseHandle(hDevice);
     return true;
 }
 
-typedef struct _TOPMOST_SEARCH_CTX
+static bool ContainsSubstrI(const wchar_t *haystack, const wchar_t *needle)
 {
-    wchar_t Keyword[128];
-    HWND    FoundHwnd;
-} TOPMOST_SEARCH_CTX;
+    if (!haystack || !needle || !*needle)
+        return false;
 
-static BOOL CALLBACK EnumTopmostWindowProc(HWND hwnd, LPARAM lParam)
+    size_t hLen = wcslen(haystack);
+    size_t nLen = wcslen(needle);
+    if (hLen < nLen)
+        return false;
+
+    for (size_t i = 0; i <= hLen - nLen; i++)
+    {
+        if (_wcsnicmp(&haystack[i], needle, nLen) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void WideToConsoleMb(const wchar_t *wstr, char *out, size_t outSize)
 {
-    TOPMOST_SEARCH_CTX *ctx = (TOPMOST_SEARCH_CTX *)lParam;
-    if (!IsWindowVisible(hwnd))
+    if (!out || outSize == 0)
+        return;
+    out[0] = '\0';
+    if (!wstr || !*wstr)
+        return;
+
+    UINT cp = GetConsoleOutputCP();
+    if (cp == 0)
+        cp = CP_ACP;
+
+    int written = WideCharToMultiByte(cp, 0, wstr, -1, out, (int)outSize, nullptr, nullptr);
+    if (written <= 0 && cp != CP_ACP)
+        written = WideCharToMultiByte(CP_ACP, 0, wstr, -1, out, (int)outSize, nullptr, nullptr);
+    if (written <= 0)
+        out[0] = '\0';
+}
+
+static bool GetWindowProcessBaseName(HWND hwnd, wchar_t *outName, DWORD outChars)
+{
+    if (!outName || outChars == 0)
+        return false;
+    outName[0] = L'\0';
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0)
+        return false;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc)
+        return false;
+
+    wchar_t fullPath[MAX_PATH] = {};
+    DWORD pathLen = _countof(fullPath);
+    BOOL ok = QueryFullProcessImageNameW(hProc, 0, fullPath, &pathLen);
+    CloseHandle(hProc);
+    if (!ok || pathLen == 0)
+        return false;
+
+    const wchar_t *base = wcsrchr(fullPath, L'\\');
+    base = base ? (base + 1) : fullPath;
+    wcscpy_s(outName, outChars, base);
+    return true;
+}
+
+struct NOTEPAD_SEARCH_CTX
+{
+    HWND consoleHwnd;
+    HWND bestHwnd;
+    int  bestScore;
+};
+
+static BOOL CALLBACK EnumNotepadWindowProc(HWND hwnd, LPARAM lParam)
+{
+    NOTEPAD_SEARCH_CTX *ctx = reinterpret_cast<NOTEPAD_SEARCH_CTX *>(lParam);
+    if (hwnd == ctx->consoleHwnd || !IsWindowVisible(hwnd))
+        return TRUE;
+
+    bool isMainTop = (GetWindow(hwnd, GW_OWNER) == nullptr) &&
+                     ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0);
+
+    wchar_t procName[MAX_PATH] = {};
+    GetWindowProcessBaseName(hwnd, procName, _countof(procName));
+
+    wchar_t clsName[128] = {};
+    GetClassNameW(hwnd, clsName, _countof(clsName));
+
+    wchar_t title[256] = {};
+    GetWindowTextW(hwnd, title, _countof(title));
+
+    int score = 0;
+    if (_wcsicmp(procName, L"notepad.exe") == 0 && isMainTop)
+    {
+        score = 3;
+    }
+    else if ((_wcsicmp(clsName, L"Notepad") == 0 || _wcsicmp(clsName, L"Notepad++") == 0) && isMainTop)
+    {
+        score = 2;
+    }
+    else if (_wcsicmp(procName, L"notepad.exe") == 0 || _wcsicmp(procName, L"notepad++.exe") == 0 ||
+             ContainsSubstrI(title, L"Notepad") || ContainsSubstrI(title, L"记事本") ||
+             ContainsSubstrI(title, L"記事本"))
+    {
+        score = 1;
+    }
+
+    if (score > ctx->bestScore)
+    {
+        ctx->bestScore = score;
+        ctx->bestHwnd = hwnd;
+        if (score == 3)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static LRESULT CALLBACK DummyNotepadWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+    {
+        LPCREATESTRUCTW cs = reinterpret_cast<LPCREATESTRUCTW>(lParam);
+        HWND hEdit = CreateWindowExW(
+            0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL,
+            0, 0, 0, 0,
+            hwnd, reinterpret_cast<HMENU>(static_cast<ULONG_PTR>(1001)),
+            cs ? cs->hInstance : GetModuleHandleW(nullptr), nullptr);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(hEdit));
+        return 0;
+    }
+    case WM_SIZE:
+    {
+        HWND hEdit = reinterpret_cast<HWND>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (hEdit)
+            MoveWindow(hEdit, 0, 0, LOWORD(lParam), HIWORD(lParam), TRUE);
+        return 0;
+    }
+    case WM_SETFOCUS:
+    {
+        HWND hEdit = reinterpret_cast<HWND>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (hEdit)
+            SetFocus(hEdit);
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+static int RunDummyNotepadWindow()
+{
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = DummyNotepadWndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"Notepad";
+    RegisterClassW(&wc);
+
+    HWND hwnd = CreateWindowExW(
+        0, L"Notepad", L"Test Notepad - Built-in",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        CW_USEDEFAULT, CW_USEDEFAULT, 640, 420,
+        nullptr, nullptr, hInst, nullptr);
+    if (!hwnd)
+        return 1;
+
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    UpdateWindow(hwnd);
+
+    MSG msg = {};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+static HWND FindNotepadWindow()
+{
+    NOTEPAD_SEARCH_CTX ctx = {};
+    ctx.consoleHwnd = GetConsoleWindow();
+    ctx.bestHwnd = nullptr;
+    ctx.bestScore = 0;
+    EnumWindows(EnumNotepadWindowProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.bestHwnd;
+}
+
+static bool TryLaunchProcessPath(const wchar_t *exePath, const wchar_t *args, DWORD creationFlags)
+{
+    if (!exePath || !*exePath || GetFileAttributesW(exePath) == INVALID_FILE_ATTRIBUTES)
+        return false;
+
+    wchar_t cmdLine[MAX_PATH * 2] = {};
+    if (args && *args)
+        swprintf_s(cmdLine, L"\"%s\" %s", exePath, args);
+    else
+        swprintf_s(cmdLine, L"\"%s\"", exePath);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exePath, cmdLine, nullptr, nullptr, FALSE, creationFlags, nullptr, nullptr, &si, &pi))
+        return false;
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+static HWND LaunchAndWaitNotepad()
+{
+    bool launched = false;
+    wchar_t candidate[MAX_PATH] = {};
+
+    UINT sysLen = GetSystemDirectoryW(candidate, _countof(candidate));
+    if (sysLen > 0 && sysLen < _countof(candidate))
+    {
+        wchar_t path[MAX_PATH] = {};
+        swprintf_s(path, L"%s\\notepad.exe", candidate);
+        launched = TryLaunchProcessPath(path, nullptr, 0);
+    }
+
+    if (!launched)
+    {
+        UINT winLen = GetWindowsDirectoryW(candidate, _countof(candidate));
+        if (winLen > 0 && winLen < _countof(candidate))
+        {
+            wchar_t path[MAX_PATH] = {};
+            swprintf_s(path, L"%s\\notepad.exe", candidate);
+            launched = TryLaunchProcessPath(path, nullptr, 0);
+            if (!launched)
+            {
+                swprintf_s(path, L"%s\\SysWOW64\\notepad.exe", candidate);
+                launched = TryLaunchProcessPath(path, nullptr, 0);
+            }
+        }
+    }
+
+    if (!launched)
+    {
+        DWORD appLen = GetEnvironmentVariableW(L"LOCALAPPDATA", candidate, _countof(candidate));
+        if (appLen > 0 && appLen < _countof(candidate))
+        {
+            wchar_t path[MAX_PATH] = {};
+            swprintf_s(path, L"%s\\Microsoft\\WindowsApps\\notepad.exe", candidate);
+            launched = TryLaunchProcessPath(path, nullptr, 0);
+        }
+    }
+
+    if (!launched)
+    {
+        HINSTANCE ret = ShellExecuteW(nullptr, L"open", L"notepad.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        launched = (reinterpret_cast<INT_PTR>(ret) > 32);
+    }
+
+    if (!launched)
+    {
+        printf(" [*] System notepad.exe not found; launching built-in Notepad test window...\n");
+        wchar_t selfPath[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, selfPath, _countof(selfPath)) > 0)
+            launched = TryLaunchProcessPath(selfPath, L"--dummy-notepad", DETACHED_PROCESS);
+    }
+
+    if (!launched)
+    {
+        LOG_ERR("Failed to launch notepad.exe or built-in test window (GLE=%lu).", GetLastError());
+        return nullptr;
+    }
+
+    for (int i = 0; i < 50; i++)
+    {
+        Sleep(100);
+        HWND hwnd = FindNotepadWindow();
+        if (hwnd)
+            return hwnd;
+    }
+    return nullptr;
+}
+
+struct VISIBLE_WINDOW_PRINT_CTX
+{
+    HWND consoleHwnd;
+    int  printed;
+    int  maxCount;
+};
+
+static BOOL CALLBACK EnumPrintVisibleWindowsProc(HWND hwnd, LPARAM lParam)
+{
+    VISIBLE_WINDOW_PRINT_CTX *ctx = reinterpret_cast<VISIBLE_WINDOW_PRINT_CTX *>(lParam);
+    if (ctx->printed >= ctx->maxCount)
+        return FALSE;
+    if (hwnd == ctx->consoleHwnd || !IsWindowVisible(hwnd))
         return TRUE;
 
     wchar_t title[256] = {};
-    int len = GetWindowTextW(hwnd, title, _countof(title));
-    if (len <= 0)
+    if (GetWindowTextW(hwnd, title, _countof(title)) <= 0)
         return TRUE;
 
-    // 大小写不敏感子串匹配
-    size_t kwLen = wcslen(ctx->Keyword);
-    if (kwLen == 0 || (size_t)len < kwLen)
+    wchar_t clsName[128] = {};
+    GetClassNameW(hwnd, clsName, _countof(clsName));
+
+    wchar_t procName[MAX_PATH] = {};
+    if (!GetWindowProcessBaseName(hwnd, procName, _countof(procName)))
+        wcscpy_s(procName, L"?");
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+
+    char titleMb[512] = {};
+    char clsMb[256] = {};
+    char procMb[260] = {};
+    WideToConsoleMb(title, titleMb, sizeof(titleMb));
+    WideToConsoleMb(clsName, clsMb, sizeof(clsMb));
+    WideToConsoleMb(procName, procMb, sizeof(procMb));
+
+    printf("   [%2d] HWND=0x%p PID=%lu Proc=%s Class=%s Title=\"%s\"\n",
+           ctx->printed + 1, reinterpret_cast<void *>(hwnd), pid, procMb, clsMb, titleMb);
+    ctx->printed++;
+    return TRUE;
+}
+
+static void PrintVisibleWindows(int maxCount)
+{
+    printf(" [*] Visible top-level windows (up to %d):\n", maxCount);
+    VISIBLE_WINDOW_PRINT_CTX ctx = {};
+    ctx.consoleHwnd = GetConsoleWindow();
+    ctx.printed = 0;
+    ctx.maxCount = maxCount;
+    EnumWindows(EnumPrintVisibleWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.printed == 0)
+        printf("   (none)\n");
+}
+
+struct KEYWORD_SEARCH_CTX
+{
+    HWND    consoleHwnd;
+    wchar_t Keyword[128];
+    HWND    FoundHwnd;
+};
+
+static BOOL CALLBACK EnumKeywordWindowProc(HWND hwnd, LPARAM lParam)
+{
+    KEYWORD_SEARCH_CTX *ctx = reinterpret_cast<KEYWORD_SEARCH_CTX *>(lParam);
+    if (hwnd == ctx->consoleHwnd || !IsWindowVisible(hwnd))
         return TRUE;
 
-    for (size_t i = 0; i <= (size_t)len - kwLen; i++)
+    wchar_t title[256] = {};
+    GetWindowTextW(hwnd, title, _countof(title));
+    if (ContainsSubstrI(title, ctx->Keyword))
     {
-        if (_wcsnicmp(&title[i], ctx->Keyword, kwLen) == 0)
-        {
-            ctx->FoundHwnd = hwnd;
-            return FALSE;
-        }
+        ctx->FoundHwnd = hwnd;
+        return FALSE;
     }
+
+    wchar_t clsName[128] = {};
+    GetClassNameW(hwnd, clsName, _countof(clsName));
+    if (ContainsSubstrI(clsName, ctx->Keyword))
+    {
+        ctx->FoundHwnd = hwnd;
+        return FALSE;
+    }
+
+    wchar_t procName[MAX_PATH] = {};
+    if (GetWindowProcessBaseName(hwnd, procName, _countof(procName)) &&
+        ContainsSubstrI(procName, ctx->Keyword))
+    {
+        ctx->FoundHwnd = hwnd;
+        return FALSE;
+    }
+
     return TRUE;
 }
 
@@ -467,31 +1072,42 @@ static HWND FindNotepadOrByTitle(const char *keyword)
 {
     if (!keyword || !*keyword)
     {
-        HWND hNotepad = FindWindowW(L"Notepad", nullptr);
-        if (hNotepad && IsWindowVisible(hNotepad))
-            return hNotepad;
+        HWND hwnd = FindNotepadWindow();
+        if (hwnd)
+            return hwnd;
 
-        TOPMOST_SEARCH_CTX ctx = {};
-        wcscpy_s(ctx.Keyword, L"Notepad");
-        EnumWindows(EnumTopmostWindowProc, (LPARAM)&ctx);
-        if (ctx.FoundHwnd)
-            return ctx.FoundHwnd;
-
-        wcscpy_s(ctx.Keyword, L"记事本");
-        EnumWindows(EnumTopmostWindowProc, (LPARAM)&ctx);
-        return ctx.FoundHwnd;
+        printf(" [*] Notepad is not running; launching notepad.exe automatically...\n");
+        return LaunchAndWaitNotepad();
     }
 
     if (strcmp(keyword, "0") == 0)
         return GetConsoleWindow();
 
-    TOPMOST_SEARCH_CTX ctx = {};
-    MultiByteToWideChar(CP_ACP, 0, keyword, -1, ctx.Keyword, _countof(ctx.Keyword));
-    EnumWindows(EnumTopmostWindowProc, (LPARAM)&ctx);
+    if (keyword[0] == '0' && (keyword[1] == 'x' || keyword[1] == 'X'))
+    {
+        char *endPtr = nullptr;
+        unsigned long long raw = strtoull(keyword, &endPtr, 16);
+        if (endPtr != keyword && *endPtr == '\0' && raw != 0)
+        {
+            HWND h = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(raw));
+            if (IsWindow(h))
+                return h;
+        }
+    }
+
+    KEYWORD_SEARCH_CTX ctx = {};
+    ctx.consoleHwnd = GetConsoleWindow();
+    UINT cp = GetConsoleCP();
+    if (cp == 0)
+        cp = CP_ACP;
+    if (MultiByteToWideChar(cp, 0, keyword, -1, ctx.Keyword, _countof(ctx.Keyword)) <= 0 && cp != CP_ACP)
+        MultiByteToWideChar(CP_ACP, 0, keyword, -1, ctx.Keyword, _countof(ctx.Keyword));
+
+    EnumWindows(EnumKeywordWindowProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.FoundHwnd;
 }
 
-static bool RunWindowTopmostTest(void)
+static bool RunWindowTopmostTest(bool singleModeActive)
 {
     printf("\n=======================================================\n");
     printf(" [Test] Notepad Topmost & Foreground Activation (IOCTL)\n");
@@ -499,6 +1115,7 @@ static bool RunWindowTopmostTest(void)
 
     // 确保当前控制台线程已初始化 Win32Thread（并加载 win32u/user32），满足驱动侧 PsGetCurrentThreadWin32Thread() 校验
     IsGUIThread(TRUE);
+    LoadLibraryW(L"win32u.dll");
 
     DRV_BOOT_CONFIG_EX cfgEx = {};
     cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
@@ -509,18 +1126,17 @@ static bool RunWindowTopmostTest(void)
     memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
 
-    HANDLE hDevice = OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
-                                                FILE_SHARE_READ | FILE_SHARE_WRITE, 10, 100, &cfgEx);
+    HANDLE hDevice = OpenTargetDriverDevice(singleModeActive, &cfgEx);
     if (hDevice == INVALID_HANDLE_VALUE)
     {
-        LOG_ERR("OpenDriverDeviceCompatible failed (GLE=%lu, verify driver is loaded)", GetLastError());
+        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, verify driver is loaded)", GetLastError());
         return false;
     }
     LOG_OK("Connected to driver device '%ls'.", MK_USER_DEVICE_NAME);
 
     while (true)
     {
-        printf("\n Enter window title keyword (Press Enter to auto-find Notepad, '0'=console, 'q'=quit): ");
+        printf("\n Enter window title/process keyword or 0xHWND (Enter=auto-find/launch Notepad, '0'=console, 'q'=quit): ");
         fflush(stdout);
 
         char inputBuf[128] = {};
@@ -540,17 +1156,20 @@ static bool RunWindowTopmostTest(void)
         HWND targetHwnd = FindNotepadOrByTitle(p);
         if (!targetHwnd || !IsWindow(targetHwnd))
         {
-            LOG_WARN("Target window not found (keyword='%s'). Ensure Notepad is open.", *p ? p : "Notepad");
+            LOG_WARN("Target window not found (keyword='%s').", *p ? p : "Notepad");
+            PrintVisibleWindows(15);
             continue;
         }
 
         wchar_t title[256] = {};
         GetWindowTextW(targetHwnd, title, _countof(title));
+        char titleMb[512] = {};
+        WideToConsoleMb(title, titleMb, sizeof(titleMb));
         bool isCurTopmost = (GetWindowLongPtrW(targetHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
         bool isCurFg = (GetForegroundWindow() == targetHwnd);
 
-        printf(" Target HWND=0x%p Title=\"%ls\" (Topmost=%s, Foreground=%s)\n",
-               (void *)targetHwnd, title, isCurTopmost ? "YES" : "NO", isCurFg ? "YES" : "NO");
+        printf(" Target HWND=0x%p Title=\"%s\" (Topmost=%s, Foreground=%s)\n",
+               reinterpret_cast<void *>(targetHwnd), titleMb, isCurTopmost ? "YES" : "NO", isCurFg ? "YES" : "NO");
         printf(" Action: [1] Topmost+Foreground(Default)  [2] Topmost Only  [3] Unset Topmost  [4] Foreground Only: ");
         fflush(stdout);
 
@@ -598,12 +1217,28 @@ static bool RunWindowTopmostTest(void)
 
 int wmain(int argc, wchar_t *argv[])
 {
+    for (int i = 1; i < argc; i++)
+    {
+        if (_wcsicmp(argv[i], L"--dummy-notepad") == 0)
+            return RunDummyNotepadWindow();
+    }
+
     bool interactive = true;
     bool forceReload = false;
     bool forceRequested = false;
     bool reloadRequested = false;
     bool unloadRequested = false;
     bool unloadAll = false;
+#ifdef SINGLE_MODE
+    bool singleMode = true;
+#else
+    bool singleMode = false;
+#endif
+    bool singleExplicit = false;
+    bool testShmRequested = false;
+    uint64_t testShmPid = 0;
+    bool testKeyRequested = false;
+    bool testTopmostRequested = false;
     for (int i = 1; i < argc; i++)
     {
         if (wcscmp(argv[i], L"--non-interactive") == 0 || wcscmp(argv[i], L"-n") == 0)
@@ -622,6 +1257,30 @@ int wmain(int argc, wchar_t *argv[])
             reloadRequested = true;
             interactive = false;
         }
+        else if (_wcsicmp(argv[i], L"--single") == 0 || _wcsicmp(argv[i], L"-s") == 0)
+        {
+            singleMode = true;
+            singleExplicit = true;
+        }
+        else if (_wcsicmp(argv[i], L"--test-shm") == 0)
+        {
+            testShmRequested = true;
+            interactive = false;
+            if (i + 1 < argc && argv[i + 1][0] != L'-')
+            {
+                testShmPid = _wcstoui64(argv[++i], nullptr, 0);
+            }
+        }
+        else if (_wcsicmp(argv[i], L"--test-key") == 0)
+        {
+            testKeyRequested = true;
+            interactive = false;
+        }
+        else if (_wcsicmp(argv[i], L"--test-topmost") == 0)
+        {
+            testTopmostRequested = true;
+            interactive = false;
+        }
         else if (_wcsicmp(argv[i], L"--unload") == 0)
         {
             unloadRequested = true;
@@ -636,6 +1295,8 @@ int wmain(int argc, wchar_t *argv[])
 
     // 静默模式与中性输出，避免明文特征暴露于进程内存中
     (void)interactive;
+    (void)forceRequested;
+    (void)singleExplicit;
 
     // ---- 1. 检查管理员权限 ----
     if (!IsRunAsAdmin())
@@ -666,9 +1327,12 @@ int wmain(int argc, wchar_t *argv[])
         }
         LOG_INFO("Unload requested: stopping driver services (i225v / Machenike)...");
 #if ENABLE_VT_FRAMEWORK
-        bool const unloaded = VtLoader::UnloadAllDrivers();
-        return unloaded ? 0 : 1;
-#else
+        if (!singleMode)
+        {
+            bool const unloaded = VtLoader::UnloadAllDrivers();
+            return unloaded ? 0 : 1;
+        }
+#endif
         SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
         if (hScm)
         {
@@ -677,7 +1341,22 @@ int wmain(int argc, wchar_t *argv[])
             LOG_OK("Successfully stopped and removed service 'i225v'.");
         }
         return 0;
-#endif
+    }
+
+    if (testShmRequested)
+    {
+        bool const res = RunShmDiagnosticsTest(singleMode, testShmPid);
+        return res ? 0 : 1;
+    }
+    if (testKeyRequested)
+    {
+        bool const res = RunKeyboardInputTest(false, singleMode);
+        return res ? 0 : 1;
+    }
+    if (testTopmostRequested)
+    {
+        bool const res = RunWindowTopmostTest(singleMode);
+        return res ? 0 : 1;
     }
 
 #if ENABLE_WECHAT_PARSER_TEST
@@ -702,6 +1381,7 @@ int wmain(int argc, wchar_t *argv[])
     }
 #endif
 
+#if !defined(SINGLE_MODE)
     // ---- 驱动异常上报链路测试分支 ----
     for (int i = 1; i < argc; i++)
     {
@@ -722,6 +1402,7 @@ int wmain(int argc, wchar_t *argv[])
             return res ? 0 : 1;
         }
     }
+#endif // !SINGLE_MODE
 
     // ---- 2. 解析命令行参数并确定 mswsk.sys 路径与宿主驱动及通信配置 ----
     wchar_t drvPath[MAX_PATH] = {};
@@ -740,8 +1421,9 @@ int wmain(int argc, wchar_t *argv[])
 #endif
     bootConfigEx.Base.Flags = 0;
 #if ENABLE_VT_FRAMEWORK
-    bool enableVt = true;
-    bootConfigEx.Base.Flags |= DRV_BOOT_FLAG_ENABLE_VT;
+    bool enableVt = !singleMode;
+    if (enableVt)
+        bootConfigEx.Base.Flags |= DRV_BOOT_FLAG_ENABLE_VT;
     payload_u64 mkLoadMode = MAPCTL_MK_MODE_NORMAL;
     bool mkLoadModeExplicit = false;
     const wchar_t *vtCmd = nullptr;
@@ -953,19 +1635,22 @@ int wmain(int argc, wchar_t *argv[])
 #endif
 
     bool menuUnload = false;
+    bool menuShmTest = false;
     bool menuKeyTest = false;
     bool menuTopmostTest = false;
 #if ENABLE_VT_FRAMEWORK
-    if (interactive && !mkLoadModeExplicit && !vtCmd)
+    if (interactive && !mkLoadModeExplicit && !vtCmd && !singleExplicit)
     {
         printf("\n=======================================================\n");
         printf(" [?] Select Driver Pipeline Mode:\n");
         printf("     1. SCM Spoof Mode [Recommended] (Intel I225-V Miniport, No Device/Symlink)\n");
         printf("     2. VT Hypervisor Hidden Mode (Intel VT-x / AMD-SVM + Memory Hidden)\n");
-        printf("     3. Unload Driver & Cleanup Services (Stop and remove i225v / Machenike services)\n");
-        printf("     4. Keyboard Input IOCTL Test (Send driver-level key via IOCTL_MK_SEND_KEY)\n");
-        printf("     5. Notepad Topmost & Foreground Test (IOCTL_MK_SET_WINDOW_TOPMOST)\n");
-        printf(" Enter option [1-5] (Press Enter for default: 1. SCM Spoof Mode): ");
+        printf("     3. SingleMode Driver (4-Lane SHM + FastIo SCM Load + Handshake Verify)\n");
+        printf("     4. Unload Driver & Cleanup Services (Stop and remove i225v / Machenike services)\n");
+        printf("     5. SHM FastIo Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
+        printf("     6. Keyboard Input Test (Lane2 FastIo NoWait + IOCTL_MK_SEND_KEY)\n");
+        printf("     7. Notepad Topmost & Foreground Test (IOCTL_MK_SET_WINDOW_TOPMOST)\n");
+        printf(" Enter option [1-7] (Press Enter for default: 1. SCM Spoof Mode): ");
         fflush(stdout);
 
         char inputBuf[128] = {};
@@ -992,15 +1677,26 @@ int wmain(int argc, wchar_t *argv[])
                 bootConfigEx.Base.Flags |= DRV_BOOT_FLAG_ENABLE_VT;
                 mkLoadMode = MAPCTL_MK_MODE_MANUAL_MAP;
             }
-            else if (strcmp(p, "3") == 0 || _stricmp(p, "unload") == 0)
+            else if (strcmp(p, "3") == 0 || _stricmp(p, "single") == 0)
+            {
+                singleMode = true;
+                enableVt = false;
+                bootConfigEx.Base.Flags &= ~DRV_BOOT_FLAG_ENABLE_VT;
+                mkLoadMode = MAPCTL_MK_MODE_NORMAL;
+            }
+            else if (strcmp(p, "4") == 0 || _stricmp(p, "unload") == 0)
             {
                 menuUnload = true;
             }
-            else if (strcmp(p, "4") == 0 || _stricmp(p, "key") == 0)
+            else if (strcmp(p, "5") == 0 || _stricmp(p, "shm") == 0)
+            {
+                menuShmTest = true;
+            }
+            else if (strcmp(p, "6") == 0 || _stricmp(p, "key") == 0)
             {
                 menuKeyTest = true;
             }
-            else if (strcmp(p, "5") == 0 || _stricmp(p, "topmost") == 0)
+            else if (strcmp(p, "7") == 0 || _stricmp(p, "topmost") == 0)
             {
                 menuTopmostTest = true;
             }
@@ -1016,12 +1712,17 @@ int wmain(int argc, wchar_t *argv[])
     if (interactive)
     {
         printf("\n=======================================================\n");
-        printf(" [?] Select Operation:\n");
-        printf("     1. Install & Start Driver [Default] (Intel I225-V Miniport Mode)\n");
+        if (singleMode)
+            printf(" [?] Select Operation [SingleMode 4-Lane SHM + FastIo]:\n");
+        else
+            printf(" [?] Select Operation:\n");
+        printf("     1. Install & Start Driver [Default] (%s)\n",
+               singleMode ? "SingleMode i225v + 4-Lane SHM Handshake" : "Intel I225-V Miniport Mode");
         printf("     2. Unload Driver & Cleanup (Stop and remove i225v service)\n");
-        printf("     3. Keyboard Input IOCTL Test (Send driver-level key via IOCTL_MK_SEND_KEY)\n");
-        printf("     4. Notepad Topmost & Foreground Test (IOCTL_MK_SET_WINDOW_TOPMOST)\n");
-        printf(" Enter option [1-4] (Press Enter for default: 1. Install & Start): ");
+        printf("     3. SHM FastIo Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
+        printf("     4. Keyboard Input Test (Lane2 FastIo NoWait + IOCTL_MK_SEND_KEY)\n");
+        printf("     5. Notepad Topmost & Foreground Test (IOCTL_MK_SET_WINDOW_TOPMOST)\n");
+        printf(" Enter option [1-5] (Press Enter for default: 1. Install & Start): ");
         fflush(stdout);
 
         char inputBuf[128] = {};
@@ -1040,42 +1741,62 @@ int wmain(int argc, wchar_t *argv[])
             {
                 menuUnload = true;
             }
-            else if (strcmp(p, "3") == 0 || _stricmp(p, "key") == 0)
+            else if (strcmp(p, "3") == 0 || _stricmp(p, "shm") == 0)
+            {
+                menuShmTest = true;
+            }
+            else if (strcmp(p, "4") == 0 || _stricmp(p, "key") == 0)
             {
                 menuKeyTest = true;
             }
-            else if (strcmp(p, "4") == 0 || _stricmp(p, "topmost") == 0)
+            else if (strcmp(p, "5") == 0 || _stricmp(p, "topmost") == 0)
             {
                 menuTopmostTest = true;
             }
         }
     }
 #endif
+    if (menuShmTest)
+    {
+        bool const ok = RunShmDiagnosticsTest(singleMode, 0);
+        if (interactive)
+        {
+            printf("\nPress any key to exit...");
+            fflush(stdout);
+            getchar();
+        }
+        return ok ? 0 : 1;
+    }
     if (menuTopmostTest)
     {
-        bool const ok = RunWindowTopmostTest();
+        bool const ok = RunWindowTopmostTest(singleMode);
         return ok ? 0 : 1;
     }
     if (menuKeyTest)
     {
-        bool const ok = RunKeyboardInputTest(interactive);
+        bool const ok = RunKeyboardInputTest(interactive, singleMode);
         return ok ? 0 : 1;
     }
     if (menuUnload)
     {
         LOG_INFO("Unload driver selected: stopping driver services (i225v / Machenike)...");
+        bool unloaded = true;
 #if ENABLE_VT_FRAMEWORK
-        bool const unloaded = VtLoader::UnloadAllDrivers();
-#else
-        SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-        if (hScm)
+        if (!singleMode)
         {
-            StopAndRemoveService(hScm, SPOOF_I225_SERVICE_NAME);
-            CloseServiceHandle(hScm);
-            LOG_OK("Successfully stopped and removed service 'i225v'.");
+            unloaded = VtLoader::UnloadAllDrivers();
         }
-        bool const unloaded = true;
+        else
 #endif
+        {
+            SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+            if (hScm)
+            {
+                StopAndRemoveService(hScm, SPOOF_I225_SERVICE_NAME);
+                CloseServiceHandle(hScm);
+                LOG_OK("Successfully stopped and removed service 'i225v'.");
+            }
+        }
         if (interactive)
         {
             printf("\nPress any key to exit...");
@@ -1085,7 +1806,7 @@ int wmain(int argc, wchar_t *argv[])
     }
 #if ENABLE_TRANSPORT_MODES
     // Interactive user prompt for selecting transport mode & port
-    if (interactive && !modeExplicit)
+    if (interactive && !modeExplicit && !singleMode)
     {
         printf("\n=======================================================\n");
         printf(" [?] Select Transport Protocol:\n");
@@ -1141,7 +1862,8 @@ int wmain(int argc, wchar_t *argv[])
     }
 
     // Interactive user prompt for port configuration (TCP / UDP)
-    if (interactive && !portExplicit && bootConfigEx.Base.TransportMode != DRV_TRANSPORT_USB && bootConfigEx.Base.TransportMode != DRV_TRANSPORT_RAW_ETH)
+    if (interactive && !portExplicit && !singleMode && bootConfigEx.Base.TransportMode != DRV_TRANSPORT_USB &&
+        bootConfigEx.Base.TransportMode != DRV_TRANSPORT_RAW_ETH)
     {
         printf(" [?] Enter Communication Port [1-65535] (Press Enter for default: 10001): ");
         fflush(stdout);
@@ -1201,7 +1923,17 @@ int wmain(int argc, wchar_t *argv[])
     if (drvPath[0] == 0)
     {
         swprintf_s(drvPath, L"%si225v.sys", exeDir);
-        if (GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
+        if (singleMode && GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
+        {
+            wchar_t singleDirPath[MAX_PATH] = {};
+            swprintf_s(singleDirPath, L"%sSingleMode\\i225v.sys", exeDir);
+            if (GetFileAttributesW(singleDirPath) != INVALID_FILE_ATTRIBUTES)
+            {
+                wcscpy_s(drvPath, singleDirPath);
+            }
+        }
+#if !defined(SINGLE_MODE)
+        if (!singleMode && GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
         {
             swprintf_s(drvPath, L"%smswsk.sys", exeDir);
             if (GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
@@ -1214,26 +1946,36 @@ int wmain(int argc, wchar_t *argv[])
                 }
             }
         }
+#endif
     }
-    const wchar_t *pTargetHost = hostDrvName;
-    LOG_INFO("Target host driver: %ls%s", pTargetHost, hostExplicit ? " (Explicit)" : " (Default: NVIDIA)");
+    if (!singleMode)
+    {
+        const wchar_t *pTargetHost = hostDrvName;
+        LOG_INFO("Target host driver: %ls%s", pTargetHost, hostExplicit ? " (Explicit)" : " (Default: NVIDIA)");
 
 #if ENABLE_TRANSPORT_MODES
-    const wchar_t *modeStr = L"TCP";
-    if (bootConfigEx.Base.TransportMode == DRV_TRANSPORT_UDP)
-        modeStr = L"UDP";
-    else if (bootConfigEx.Base.TransportMode == DRV_TRANSPORT_USB)
-        modeStr = L"USB";
-    else if (bootConfigEx.Base.TransportMode == DRV_TRANSPORT_RAW_ETH)
-        modeStr = L"RawEthernet (0x8844)";
+        const wchar_t *modeStr = L"TCP";
+        if (bootConfigEx.Base.TransportMode == DRV_TRANSPORT_UDP)
+            modeStr = L"UDP";
+        else if (bootConfigEx.Base.TransportMode == DRV_TRANSPORT_USB)
+            modeStr = L"USB";
+        else if (bootConfigEx.Base.TransportMode == DRV_TRANSPORT_RAW_ETH)
+            modeStr = L"RawEthernet (0x8844)";
 
-    LOG_INFO("Boot Transport: %ls (Port=%u, Token=0x%08X)", modeStr, bootConfigEx.Base.Port,
-             bootConfigEx.Base.AuthToken);
+        LOG_INFO("Boot Transport: %ls (Port=%u, Token=0x%08X)", modeStr, bootConfigEx.Base.Port,
+                 bootConfigEx.Base.AuthToken);
 #else
-    LOG_INFO("Boot Transport: [Disabled] (Token=0x%08X)", bootConfigEx.Base.AuthToken);
+        LOG_INFO("Boot Transport: [Disabled] (Token=0x%08X)", bootConfigEx.Base.AuthToken);
 #endif
-    LOG_INFO("Boot URLs: Login=%s, Api=%s, Report=%s", bootConfigEx.LoginUrl, bootConfigEx.ApiUrl,
-             bootConfigEx.ReportUrl);
+        LOG_INFO("Boot URLs: Login=%s, Api=%s, Report=%s", bootConfigEx.LoginUrl, bootConfigEx.ApiUrl,
+                 bootConfigEx.ReportUrl);
+    }
+    else
+    {
+        (void)hostExplicit;
+        (void)hostDrvName;
+        LOG_INFO("Pipeline Target: [SingleMode] (i225v.sys, 4-Lane SHM + FastIo, Zero Legacy IOCTL Fallback)");
+    }
 
     // ---- 3. 根据模式宏分流执行加载流程（优先支持 VT 三合一单驱动内嵌加载与防重复加载检测） ----
     bool ok = false;
@@ -1406,16 +2148,20 @@ int wmain(int argc, wchar_t *argv[])
         if (attr == INVALID_FILE_ATTRIBUTES)
         {
             LOG_ERR("Driver file not found: %ls (GLE=%lu)", drvPath, GetLastError());
-#if ENABLE_TRANSPORT_MODES
-            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | mswsk.sys] [-h host.sys] [--tcp [port] | --udp [port] | --usb] [-t token] "
-                   "[--force] [--reload] [--unload] [--unload-all] [--non-interactive] "
+#ifdef SINGLE_MODE
+            printf("\nUsage: loader.exe [i225v.sys] [--single] [--force] [--reload] [--unload] [--unload-all] "
+                   "[--test-shm [pid]] [--test-key] [--test-topmost] [--non-interactive]\n");
+#elif ENABLE_TRANSPORT_MODES
+            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | i225v.sys] [--single] [-h host.sys] "
+                   "[--tcp [port] | --udp [port] | --usb] [-t token] [--force] [--reload] [--unload] "
+                   "[--unload-all] [--test-shm [pid]] [--test-key] [--test-topmost] [--non-interactive] "
                    "[--api-url <url>] [--login-url <url>] [--report-url <url>] [--test-report [url]] [--test-wx [alias] "
                    "[chatroom]]\n");
 #else
-            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | mswsk.sys] [-h host.sys] [-t token] "
-                   "[--force] [--reload] [--unload] [--unload-all] [--non-interactive] "
-                   "[--api-url <url>] [--login-url <url>] [--report-url <url>] [--test-report [url]] [--test-wx [alias] "
-                   "[chatroom]]\n");
+            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | i225v.sys] [--single] [-h host.sys] [-t token] "
+                   "[--force] [--reload] [--unload] [--unload-all] [--test-shm [pid]] [--test-key] [--test-topmost] "
+                   "[--non-interactive] [--api-url <url>] [--login-url <url>] [--report-url <url>] "
+                   "[--test-report [url]] [--test-wx [alias] [chatroom]]\n");
 #endif
             if (interactive)
             {
@@ -1426,36 +2172,58 @@ int wmain(int argc, wchar_t *argv[])
             return 1;
         }
 
-#if MODE_MANUAL_MAP_CAVE || MODE_MANUAL_MAP
-        wchar_t machenikePath[MAX_PATH] = {};
-        swprintf_s(machenikePath, L"%sMachenike.sys", exeDir);
-        if (GetFileAttributesW(machenikePath) == INVALID_FILE_ATTRIBUTES)
+        if (singleMode)
         {
-            LOG_ERR("Machenike.sys not found in program directory: %ls (GLE=%lu)", machenikePath, GetLastError());
-            printf("\n[Error] Machenike.sys not found in program directory. Please place Machenike.sys beside loader.exe.\n");
-            if (interactive)
+            LOG_INFO("Pipeline Mode: [SingleMode SCM] (Intel I225-V Miniport + 4-Lane SHM FastIo, Zero Fallback)");
+            ok = LoadDrvWskViaSCM(drvPath, SPOOF_I225_SERVICE_NAME, forceReload, nullptr, nullptr);
+            if (ok)
             {
-                printf("Press any key to exit...");
-                fflush(stdout);
-                getchar();
+                ok = VerifySingleModeShmHandshake(INVALID_HANDLE_VALUE, true);
+                if (!ok)
+                {
+                    LOG_ERR("[SingleMode] Strict 4-Lane SHM handshake failed; rolling back i225v service...");
+                    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+                    if (hScm)
+                    {
+                        StopAndRemoveService(hScm, SPOOF_I225_SERVICE_NAME);
+                        CloseServiceHandle(hScm);
+                    }
+                }
             }
-            return 1;
         }
+        else
+        {
+#if MODE_MANUAL_MAP_CAVE || MODE_MANUAL_MAP
+            wchar_t machenikePath[MAX_PATH] = {};
+            swprintf_s(machenikePath, L"%sMachenike.sys", exeDir);
+            if (GetFileAttributesW(machenikePath) == INVALID_FILE_ATTRIBUTES)
+            {
+                LOG_ERR("Machenike.sys not found in program directory: %ls (GLE=%lu)", machenikePath, GetLastError());
+                printf("\n[Error] Machenike.sys not found in program directory. Please place Machenike.sys beside loader.exe.\n");
+                if (interactive)
+                {
+                    printf("Press any key to exit...");
+                    fflush(stdout);
+                    getchar();
+                }
+                return 1;
+            }
 #endif
 
 /* [CAVE DISABLED] Code Cave 模式已全部注释
 #if MODE_MANUAL_MAP_CAVE
-        LOG_INFO("Pipeline Mode: [ManualMapCave] (PTE Remap & Host Code Cave Hijack)");
-        ok = LoadDrvWskViaCave(drvPath, L"Machenike.sys", pTargetHost, forceReload, &bootConfigEx.Base);
+            LOG_INFO("Pipeline Mode: [ManualMapCave] (PTE Remap & Host Code Cave Hijack)");
+            ok = LoadDrvWskViaCave(drvPath, L"Machenike.sys", pTargetHost, forceReload, &bootConfigEx.Base);
 #endif
 */
 #if MODE_MANUAL_MAP
-        LOG_INFO("Pipeline Mode: [ManualMap] (Kernel Allocated Pool Memory)");
-        ok = LoadDrvWskViaPool(drvPath, L"Machenike.sys", forceReload, &bootConfigEx.Base);
+            LOG_INFO("Pipeline Mode: [ManualMap] (Kernel Allocated Pool Memory)");
+            ok = LoadDrvWskViaPool(drvPath, L"Machenike.sys", forceReload, &bootConfigEx.Base);
 #else
-        LOG_INFO("Pipeline Mode: [Normal SCM] (Standard Windows Service Control Manager)");
-        ok = LoadDrvWskViaSCM(drvPath, SPOOF_I225_SERVICE_NAME, forceReload, &bootConfigEx.Base, &bootConfigEx);
+            LOG_INFO("Pipeline Mode: [Normal SCM] (Standard Windows Service Control Manager)");
+            ok = LoadDrvWskViaSCM(drvPath, SPOOF_I225_SERVICE_NAME, forceReload, &bootConfigEx.Base, &bootConfigEx);
 #endif
+        }
     }
 
     if (ok)

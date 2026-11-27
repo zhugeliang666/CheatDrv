@@ -72,8 +72,13 @@ class LeechCoreEngine
     static ULONG ReadPhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf, ULONG count);
     static VOID ReadScatter(_In_ HANDLE hLC, _In_ ULONG cMEMs, _Inout_ PMEM_SCATTER *ppMEMs);
     static VOID WriteScatter(_In_ HANDLE hLC, _In_ ULONG cMEMs, _Inout_ PMEM_SCATTER *ppMEMs);
-    static BOOLEAN ReadVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffer, _In_ ULONG Size);
+    static BOOLEAN ReadVirtualMemoryEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffer, _In_ ULONG Size,
+                                       _In_ BOOLEAN BypassCache = FALSE);
     static BOOLEAN WriteVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _In_ const PVOID Buffer, _In_ ULONG Size);
+    static VOID InvalidateCr3Cache(_In_ ULONG64 Cr3);
+    static BOOLEAN ExecBytecode(_In_ ULONG64 Cr3, _In_reads_(cInstructions) const VM_INSTRUCTION *pInstructions,
+                                _In_ ULONG cInstructions, _Out_ PULONG64 pqwResult, _Out_ PULONG pdwError);
+    static VOID GetCacheStats(_Out_opt_ PULONG64 pL1Hits, _Out_opt_ PULONG64 pL2Hits, _Out_opt_ PULONG64 pWalks);
 };
 #endif
 
@@ -102,7 +107,13 @@ extern "C"
     BOOLEAN LcMemMap_GetRangesAsStruct(_In_ PLC_CONTEXT ctxLC, _Out_ PUCHAR *ppbDataOut, _Out_opt_ PULONG pcbDataOut);
 
     BOOLEAN LcReadVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffer, _In_ ULONG Size);
+    BOOLEAN LcReadVirtualMemoryEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffer, _In_ ULONG Size,
+                                  _In_ BOOLEAN BypassCache);
     BOOLEAN LcWriteVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _In_ const PVOID Buffer, _In_ ULONG Size);
+    VOID LcInvalidateCr3Cache(_In_ ULONG64 Cr3);
+    BOOLEAN LcExecBytecodePublic(_In_ ULONG64 Cr3, _In_reads_(cInstructions) const VM_INSTRUCTION *pInstructions,
+                                 _In_ ULONG cInstructions, _Out_ PULONG64 pqwResult, _Out_ PULONG pdwError);
+    VOID LcGetCacheStats(_Out_opt_ PULONG64 pL1Hits, _Out_opt_ PULONG64 pL2Hits, _Out_opt_ PULONG64 pWalks);
 
     // VOID TriggerUnload -> DriverCore::TriggerUnload
 

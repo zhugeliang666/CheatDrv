@@ -3,7 +3,9 @@
 #include "KeyboardInput.h"
 #include "LeechCoreEngine.h"
 #include "MachenikeString.h"
+#include "SingleAuth.h"
 #include "SingleMain.h"
+#include "SingleShm.h"
 #include "Struct.h"
 #include "Utils.h"
 #include "VtEngine.h"
@@ -335,6 +337,49 @@ static NTSTATUS DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
     NTSTATUS status = STATUS_SUCCESS;
 
+#if NO_AUTH == 0
+    ULONG currentPid = (g_pGlobalUserVar && g_pGlobalUserVar->Func.PsGetCurrentProcessId)
+                           ? (ULONG)(ULONG_PTR)g_pGlobalUserVar->Func.PsGetCurrentProcessId()
+                           : 0;
+    status = STATUS_ACCESS_DENIED;
+    if (pIrpStack && pIrpStack->FileObject && pIrpStack->FileObject->FileName.Length > 0 && currentPid != 0)
+    {
+        ULONG currentToken = 0;
+        if (NT_SUCCESS(ParseTokenFromFileName(&pIrpStack->FileObject->FileName, &currentToken)) &&
+            SingleAuth::ValidateDynamicToken(currentToken, currentPid))
+        {
+            DRV_BOOT_CONFIG_EX cfgEx = {};
+            PVOID pMatchedAnchor = NULL;
+            if (NT_SUCCESS(DrvSecurity::ScanAndDecryptUserPayload(currentToken, &cfgEx, &pMatchedAnchor)))
+            {
+                if (SingleAuth::ActivatePrimarySession(pIrpStack->FileObject, currentPid, &cfgEx))
+                {
+                    if (g_pGlobalUserVar && g_pGlobalUserVar->Func.memcpy)
+                        g_pGlobalUserVar->Func.memcpy(&g_BootConfigEx, &cfgEx, sizeof(g_BootConfigEx));
+                    else
+                        memcpy(&g_BootConfigEx, &cfgEx, sizeof(g_BootConfigEx));
+                    g_bHasBootConfig = TRUE;
+                    status = STATUS_SUCCESS;
+                }
+                if (pMatchedAnchor)
+                {
+                    __try
+                    {
+                        RtlSecureZeroMemory(pMatchedAnchor, sizeof(DRV_USER_PAYLOAD_ANCHOR));
+                    }
+                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    {
+                    }
+                }
+                RtlSecureZeroMemory(&cfgEx, sizeof(cfgEx));
+            }
+            else if (SingleAuth::AuthorizeAuxHandle(pIrpStack->FileObject, currentPid))
+            {
+                status = STATUS_SUCCESS;
+            }
+        }
+    }
+#else
     if (pIrpStack && pIrpStack->FileObject && pIrpStack->FileObject->FileName.Length > 0)
     {
         ULONG currentToken = 0;
@@ -352,20 +397,9 @@ static NTSTATUS DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
                 DBG("[+] DispatchCreate: Decrypted BootConfig from loader memory (Mode=%u Port=%u Flags=0x%08X)",
                     g_BootConfigEx.Base.TransportMode, g_BootConfigEx.Base.Port, g_BootConfigEx.Base.Flags);
             }
-            else
-            {
-                DBG("[-] DispatchCreate: ScanAndDecryptUserPayload failed (Token=0x%08X)", currentToken);
-            }
-        }
-        else
-        {
-            DBG("[-] DispatchCreate: ParseTokenFromFileName failed (Path='%wZ')", &pIrpStack->FileObject->FileName);
         }
     }
-    else
-    {
-        DBG("[*] DispatchCreate: Opened without filename token");
-    }
+#endif
 
     pIrp->IoStatus.Status = status;
     pIrp->IoStatus.Information = 0;
@@ -373,7 +407,7 @@ static NTSTATUS DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     return status;
 }
 
-static VOID ResolveTargetProcessInfo(ULONG64 pid, ULONG64 *outCr3, ULONG64 *outBase)
+VOID SingleMain::ResolveTargetProcessInfo(ULONG64 pid, ULONG64 *outCr3, ULONG64 *outBase)
 {
     if (outCr3)
         *outCr3 = 0;
@@ -458,9 +492,30 @@ BOOLEAN MachenikeGetCpuid(ULONG FunctionId, PULONG pEax, PULONG pEbx, PULONG pEc
     }
 }
 
+static NTSTATUS DispatchCleanup(PDEVICE_OBJECT pDevObj, PIRP pIrp)
+{
+    UNREFERENCED_PARAMETER(pDevObj);
+    PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
+    if (pIrpStack && pIrpStack->FileObject)
+    {
+        SingleShm::CleanupByFileObject(pIrpStack->FileObject);
+        SingleAuth::RevokeHandle(pIrpStack->FileObject);
+    }
+    pIrp->IoStatus.Status = STATUS_SUCCESS;
+    pIrp->IoStatus.Information = 0;
+    IoCompleteRequest(pIrp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS DispatchClose(PDEVICE_OBJECT pDevObj, PIRP pIrp)
 {
     UNREFERENCED_PARAMETER(pDevObj);
+    PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
+    if (pIrpStack && pIrpStack->FileObject)
+    {
+        SingleShm::CleanupByFileObject(pIrpStack->FileObject);
+        SingleAuth::RevokeHandle(pIrpStack->FileObject);
+    }
     DBG("[*] DispatchClose: Handle closed");
     pIrp->IoStatus.Status = STATUS_SUCCESS;
     pIrp->IoStatus.Information = 0;
@@ -482,6 +537,14 @@ static NTSTATUS IoDeviceControl(PDEVICE_OBJECT pDevObj, PIRP pIrp)
 
     UNREFERENCED_PARAMETER(outBufLen);
     UNREFERENCED_PARAMETER(outBuf);
+
+    if (!SingleAuth::VerifyIoctlAuthorized(irpSp->FileObject))
+    {
+        pIrp->IoStatus.Status = STATUS_ACCESS_DENIED;
+        pIrp->IoStatus.Information = 0;
+        IoCompleteRequest(pIrp, IO_NO_INCREMENT);
+        return STATUS_ACCESS_DENIED;
+    }
 
     switch (ioControlCode)
     {
@@ -523,167 +586,20 @@ static NTSTATUS IoDeviceControl(PDEVICE_OBJECT pDevObj, PIRP pIrp)
         status = KeyboardInput::CloseDevice();
         DBG("[+] IoDeviceControl: Closed input device state (0x%08X)", status);
         break;
-    case IOCTL_MK_QUERY_CR3:
-        if (!inBuf || inBufLen < sizeof(MK_QUERY_CR3_REQ) || !outBuf || outBufLen < sizeof(MK_QUERY_CR3_RSP))
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-        }
-        else
-        {
-            MK_QUERY_CR3_REQ req = *(const MK_QUERY_CR3_REQ *)inBuf;
-            MK_QUERY_CR3_RSP rsp = {};
-            ResolveTargetProcessInfo(req.Pid, &rsp.Cr3, &rsp.SectionBase);
-            *(MK_QUERY_CR3_RSP *)outBuf = rsp;
-            bytesReturned = sizeof(MK_QUERY_CR3_RSP);
-            status = rsp.Cr3 ? STATUS_SUCCESS : STATUS_NOT_FOUND;
-        }
+    case IOCTL_MK_SHM_REGISTER:
+        status = SingleShm::HandleRegisterIoctl(irpSp->FileObject, inBuf, inBufLen, outBuf, outBufLen, &bytesReturned);
         break;
-    case IOCTL_MK_READ_VIRTUAL_MEM:
-        if (!inBuf || inBufLen < sizeof(MK_VIRT_MEM_REQ))
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-        }
-        else
-        {
-            MK_VIRT_MEM_REQ req = *(const MK_VIRT_MEM_REQ *)inBuf;
-            if (req.Size == 0 || req.Size > 0x1000000 || !req.Va)
-            {
-                status = STATUS_INVALID_PARAMETER;
-            }
-            else if (!outBuf || outBufLen < req.Size)
-            {
-                status = STATUS_BUFFER_TOO_SMALL;
-            }
-            else
-            {
-                ULONG64 cr3 = req.Cr3;
-                if (!cr3 && req.Pid)
-                    ResolveTargetProcessInfo(req.Pid, &cr3, NULL);
-                if (!cr3)
-                {
-                    status = STATUS_INVALID_PARAMETER;
-                }
-                else if (LeechCoreEngine::ReadVirtualMemory(cr3, req.Va, outBuf, req.Size))
-                {
-                    bytesReturned = req.Size;
-                    status = STATUS_SUCCESS;
-                }
-                else
-                {
-                    status = STATUS_UNSUCCESSFUL;
-                }
-            }
-        }
+    case IOCTL_MK_SHM_UNREGISTER:
+        status = SingleShm::HandleUnregisterIoctl(irpSp->FileObject);
         break;
-    case IOCTL_MK_WRITE_VIRTUAL_MEM:
-        if (!inBuf || inBufLen < sizeof(MK_VIRT_MEM_REQ))
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-        }
-        else
-        {
-            MK_VIRT_MEM_REQ req = *(const MK_VIRT_MEM_REQ *)inBuf;
-            if (req.Size == 0 || req.Size > 0x1000000 || !req.Va)
-            {
-                status = STATUS_INVALID_PARAMETER;
-            }
-            else if (inBufLen - sizeof(MK_VIRT_MEM_REQ) < req.Size)
-            {
-                status = STATUS_BUFFER_TOO_SMALL;
-            }
-            else
-            {
-                ULONG64 cr3 = req.Cr3;
-                if (!cr3 && req.Pid)
-                    ResolveTargetProcessInfo(req.Pid, &cr3, NULL);
-                if (!cr3)
-                {
-                    status = STATUS_INVALID_PARAMETER;
-                }
-                else if (LeechCoreEngine::WriteVirtualMemory(cr3, req.Va,
-                                                             (PVOID)((PUCHAR)inBuf + sizeof(MK_VIRT_MEM_REQ)), req.Size))
-                {
-                    status = STATUS_SUCCESS;
-                }
-                else
-                {
-                    status = STATUS_UNSUCCESSFUL;
-                }
-            }
-        }
+    case IOCTL_MK_SHM_BIND:
+        status = SingleShm::HandleBindIoctl(irpSp->FileObject, inBuf, inBufLen);
         break;
-    case IOCTL_MK_READ_BATCH:
-        if (!inBuf || inBufLen < sizeof(MK_READ_BATCH_REQ))
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-        }
-        else
-        {
-            MK_READ_BATCH_REQ req = *(const MK_READ_BATCH_REQ *)inBuf;
-            if (req.Count == 0 || req.Count > MK_MAX_BATCH_ITEMS ||
-                inBufLen < sizeof(MK_READ_BATCH_REQ) + req.Count * sizeof(MK_BATCH_ITEM))
-            {
-                status = STATUS_INVALID_PARAMETER;
-            }
-            else
-            {
-                MK_BATCH_ITEM items[MK_MAX_BATCH_ITEMS];
-                ULONG totalData = 0;
-                BOOLEAN valid = TRUE;
-                const MK_BATCH_ITEM *srcItems = (const MK_BATCH_ITEM *)((const UCHAR *)inBuf + sizeof(MK_READ_BATCH_REQ));
-                for (ULONG i = 0; i < req.Count; i++)
-                {
-                    items[i] = srcItems[i];
-                    if (items[i].Size == 0 || items[i].Size > 4096 || totalData > 0x100000 - items[i].Size)
-                    {
-                        valid = FALSE;
-                        break;
-                    }
-                    totalData += items[i].Size;
-                }
-
-                ULONG needOut = req.Count * sizeof(ULONG) + totalData;
-                if (!valid)
-                {
-                    status = STATUS_INVALID_PARAMETER;
-                }
-                else if (!outBuf || outBufLen < needOut)
-                {
-                    status = STATUS_BUFFER_TOO_SMALL;
-                }
-                else
-                {
-                    ULONG64 cr3 = req.Cr3;
-                    if (!cr3 && req.Pid)
-                        ResolveTargetProcessInfo(req.Pid, &cr3, NULL);
-                    if (!cr3)
-                    {
-                        status = STATUS_INVALID_PARAMETER;
-                    }
-                    else
-                    {
-                        ULONG *okArr = (ULONG *)outBuf;
-                        PUCHAR dataPtr = (PUCHAR)outBuf + req.Count * sizeof(ULONG);
-                        for (ULONG i = 0; i < req.Count; i++)
-                        {
-                            if (items[i].Va >= 0x10000 &&
-                                LeechCoreEngine::ReadVirtualMemory(cr3, items[i].Va, dataPtr, items[i].Size))
-                            {
-                                okArr[i] = 1;
-                            }
-                            else
-                            {
-                                okArr[i] = 0;
-                                RtlZeroMemory(dataPtr, items[i].Size);
-                            }
-                            dataPtr += items[i].Size;
-                        }
-                        bytesReturned = needOut;
-                        status = STATUS_SUCCESS;
-                    }
-                }
-            }
-        }
+    case IOCTL_MK_SHM_COMMIT_LANE0:
+    case IOCTL_MK_SHM_COMMIT_LANE1:
+    case IOCTL_MK_SHM_COMMIT_LANE2:
+    case IOCTL_MK_SHM_COMMIT_LANE3:
+        status = SingleShm::HandleCommitIoctl(irpSp->FileObject, (ioControlCode - IOCTL_MK_SHM_COMMIT_LANE0) >> 2);
         break;
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
@@ -708,6 +624,8 @@ static VOID DriverUnload(PDRIVER_OBJECT pDriverObj)
     DBG("[*] DriverUnload: VtEngine::Cleanup completed");
 #endif
 
+    SingleShm::Shutdown();
+    SingleAuth::Reset();
     LeechCoreEngine::Cleanup();
 
     if (UserVar)
@@ -815,10 +733,13 @@ NTSTATUS SingleMain::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
     }
     else
     {
+        SingleAuth::Initialize();
         pDriverObj->DriverUnload = DriverUnload;
         pDriverObj->MajorFunction[IRP_MJ_CREATE] = DispatchCreate;
+        pDriverObj->MajorFunction[IRP_MJ_CLEANUP] = DispatchCleanup;
         pDriverObj->MajorFunction[IRP_MJ_CLOSE] = DispatchClose;
         pDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL] = IoDeviceControl;
+        SingleShm::Initialize(pDriverObj, UserVar);
 
         static const WCHAR s_EncDev[] = {
             (WCHAR)(L'\\' ^ 0xA5A5), (WCHAR)(L'D' ^ 0xA5A5), (WCHAR)(L'e' ^ 0xA5A5), (WCHAR)(L'v' ^ 0xA5A5),

@@ -35,6 +35,12 @@
     <ClInclude Include="whql_io.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="single_shm_client.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="..\SingleMode\SingleShmAbi.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="extract_shellcode.py">

@@ -133,7 +133,9 @@
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
     <EnableInf2cat>false</EnableInf2cat>
     <TargetName>i225v</TargetName>
-    <OutDir>$(ProjectDir)bin\SingleMode\</OutDir>
+    <SingleNoAuth Condition="'$(SingleNoAuth)' == ''">0</SingleNoAuth>
+    <OutDir Condition="'$(SingleNoAuth)' != '1'">$(ProjectDir)bin\SingleMode\</OutDir>
+    <OutDir Condition="'$(SingleNoAuth)' == '1'">$(ProjectDir)bin\SingleModeDebug\</OutDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
@@ -234,7 +236,7 @@
       <ControlFlowGuard>false</ControlFlowGuard>
       <LanguageStandard>Default</LanguageStandard>
       <TreatWarningAsError>false</TreatWarningAsError>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);SINGLE_MODE=1</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);SINGLE_MODE=1;NO_AUTH=$(SingleNoAuth)</PreprocessorDefinitions>
       <AdditionalOptions>%(AdditionalOptions) /Gs9999999 /utf-8</AdditionalOptions>
     </ClCompile>
   </ItemDefinitionGroup>
@@ -244,6 +246,12 @@
   <ItemGroup>
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="SingleMode\SingleMain.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'!='SingleMode|x64'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="SingleMode\SingleAuth.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'!='SingleMode|x64'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="SingleMode\SingleShm.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'!='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Input\KeyboardInput.cpp">
@@ -320,6 +328,9 @@
   <ItemGroup>
     <ClInclude Include="Core\Common.h" />
     <ClInclude Include="SingleMode\SingleMain.h" />
+    <ClInclude Include="SingleMode\SingleAuth.h" />
+    <ClInclude Include="SingleMode\SingleShm.h" />
+    <ClInclude Include="SingleMode\SingleShmAbi.h" />
     <ClInclude Include="Input\KeyboardInput.h" />
     <ClInclude Include="Core\DbgLog.h" />
     <ClInclude Include="Core\DriverCore.h" />
