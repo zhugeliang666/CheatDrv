@@ -2615,42 +2615,14 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
                 return STATUS_INVALID_PARAMETER;
 #endif
             }
-            /* 若为 TCP 或 UDP 模式，先根据宏开关判断是否调用 UdpDiscovery_DiscoverClient 发现设备 */
+            /* TCP/UDP 模式直接启动服务端 */
             if (srvParams.Mode == MK_SERVER_MODE_WSK_TCP || srvParams.Mode == MK_SERVER_MODE_WSK_UDP)
             {
-#if ENABLE_UDP_CLIENT_DISCOVERY
-                MK_DISCOVERY_RESULT discResult = {0};
-                MK_DISCOVERY_PARAMS discParams = {0};
-                discParams.TimeoutMs = 5000;
-                discParams.ServerTcpPort = (USHORT)srvParams.Port;
-                DBG("[*] DriverEntry: Discovering client before starting %s server (Port=%u)...",
-                    (srvParams.Mode == MK_SERVER_MODE_WSK_TCP) ? "WSK TCP" : "WSK UDP", srvParams.Port);
-                NTSTATUS discStatus = UdpDiscovery_DiscoverClient(UserVar, &discParams, &discResult);
-                if (NT_SUCCESS(discStatus) && discResult.fFound)
-                {
-                    DBG("[+] DriverEntry: Client discovered at %s:%u, starting server...", discResult.ClientIpStr,
-                        discResult.ClientPort);
-                    srvStatus = TransportManager::StartServer(UserVar, &srvParams);
-                    DBG("[*] DriverEntry: Start %s server status=0x%08X (port=%u)",
-                        (srvParams.Mode == MK_SERVER_MODE_WSK_TCP) ? "TCP" : "UDP", srvStatus, srvParams.Port);
-                }
-                else
-                {
-                    DBG("[-] DriverEntry: Client discovery failed (status=0x%08X, fFound=%d), abort starting server",
-                        discStatus, discResult.fFound);
-                    srvStatus = NT_SUCCESS(discStatus) ? STATUS_DEVICE_NOT_CONNECTED : discStatus;
-                    ExceptionReporter::Report("DriverEntry_ManualMap", srvStatus,
-                                              "Client discovery failed or target client not found");
-                }
-#else
-                DBG("[*] DriverEntry: ENABLE_UDP_CLIENT_DISCOVERY=0, skipping discovery and starting %s server "
-                    "directly "
-                    "(Port=%u)...",
+                DBG("[*] DriverEntry: Starting %s server directly (Port=%u)...",
                     (srvParams.Mode == MK_SERVER_MODE_WSK_TCP) ? "TCP" : "UDP", srvParams.Port);
                 srvStatus = TransportManager::StartServer(UserVar, &srvParams);
                 DBG("[*] DriverEntry: Start %s server status=0x%08X (port=%u)",
                     (srvParams.Mode == MK_SERVER_MODE_WSK_TCP) ? "TCP" : "UDP", srvStatus, srvParams.Port);
-#endif
             }
             else
             {

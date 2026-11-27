@@ -158,14 +158,6 @@
 #define MK_ENABLE_MANUAL_MAP 0
 #endif
 
-
-// 6. UDP 客户端握手发现开关 (针对手动映射模式/预启动):
-//    1 = 启动网络服务端前先执行 5 秒 UDP 局域网广播握手发现客户端
-//    0 = 跳过发现，直接拉起 TCP/UDP 服务端 (同机或单机调试推荐)
-#ifndef ENABLE_UDP_CLIENT_DISCOVERY
-#define ENABLE_UDP_CLIENT_DISCOVERY 0
-#endif
-
 // 7. ACE 对抗 - 伪造 LDR 表项开关:
 //    1 = 启用（伪造/顶替 LDR 链表项对抗模块扫描）
 //    0 = 禁用（保留宿主原生状态，不进行 LDR 链表摘除与伪造）
