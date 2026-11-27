@@ -91,86 +91,6 @@ static bool ElevateAndRestart(int argc, wchar_t *argv[])
     return true;
 }
 
-#if !defined(SINGLE_MODE)
-// ---- 触发驱动内核异常上报测试 ----
-static bool TestTriggerDriverReport(const char *targetUrl)
-{
-    printf("\n=======================================================\n");
-    printf(" [Test] CheatDrv driver exception report pipeline end-to-end test\n");
-    printf("=======================================================\n");
-    printf(" [*] Target report URL (ApiUrl): %s\n", targetUrl);
-
-    // 1. 构造基础配置，把 ApiUrl 传入驱动
-    DRV_BOOT_CONFIG_EX cfgEx = {};
-    cfgEx.Base.Magic = DRV_BOOT_MAGIC;
-#if ENABLE_TRANSPORT_MODES
-    cfgEx.Base.TransportMode = DRV_TRANSPORT_TCP;
-    cfgEx.Base.Port = 10001;
-#endif
-    cfgEx.Base.Flags = 0;
-    GetModuleFileNameW(NULL, cfgEx.HostLoaderPath, 260);
-
-    FILETIME ft = {};
-    GetSystemTimeAsFileTime(&ft);
-    uint64_t ft64 = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-    uint64_t sec = ft64 / 10000000ULL;
-    if (sec >= 11644473600ULL)
-        sec -= 11644473600ULL;
-    uint64_t counter = sec / g_Step;
-    cfgEx.Base.AuthToken = CalcToken(counter, GetCurrentProcessId());
-
-#ifndef DEFAULT_TEST_SESSION_TOKEN
-#define DEFAULT_TEST_SESSION_TOKEN 0x8899AABBCCDDEEFFULL
-#endif
-
-    uint64_t defaultSessionKey = DEFAULT_TEST_SESSION_TOKEN;
-    uint64_t defaultSessionKey2 = ~DEFAULT_TEST_SESSION_TOKEN;
-    memcpy(&cfgEx.Base.SessionToken[0], &defaultSessionKey, 8);
-    memcpy(&cfgEx.Base.SessionToken[8], &defaultSessionKey2, 8);
-
-    strcpy_s(cfgEx.ApiUrl, sizeof(cfgEx.ApiUrl), targetUrl);
-    strcpy_s(cfgEx.LoginUrl, sizeof(cfgEx.LoginUrl), targetUrl);
-    strcpy_s(cfgEx.ReportUrl, sizeof(cfgEx.ReportUrl), targetUrl);
-
-    printf(" [*] Step 1: Opening driver device '%ls' with ApiUrl and Token...\n", MK_USER_DEVICE_NAME);
-    HANDLE hDevice = OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
-                                                FILE_SHARE_READ | FILE_SHARE_WRITE, 15, 100, &cfgEx);
-
-    if (hDevice == INVALID_HANDLE_VALUE)
-    {
-        DWORD gle = GetLastError();
-        LOG_ERR("OpenDriverDeviceCompatible failed (GLE=%lu, please verify driver is loaded and running)", gle);
-        return false;
-    }
-
-    LOG_OK("Driver connected! Kernel received and stored ApiUrl: %s", targetUrl);
-
-    // 2. 向驱动发送未知 IOCTL 控制码 (命中 DriverCore::DispatchDeviceControl default: 分支)
-    // 驱动将在内核中调用: ExceptionReporter::Report("WskIoDeviceControl_Default", STATUS_INVALID_DEVICE_REQUEST,
-    // "Unknown IOCTL code");
-    DWORD fakeIoctl = 0xDEADBEEF;
-    DWORD bytesReturned = 0;
-
-    printf(" [*] Step 2: Sending unknown test IOCTL (0x%08X) to trigger kernel exception...\n", fakeIoctl);
-    BOOL ioOk = DeviceIoControl(hDevice, fakeIoctl, NULL, 0, NULL, 0, &bytesReturned, NULL);
-    if (!ioOk)
-    {
-        DWORD gle = GetLastError();
-        LOG_OK("Driver intercepted unknown control code and triggered exception report as expected (GLE=%lu)", gle);
-        LOG_INFO("Driver invoked ExceptionReporter::Report and queued work item, sending async POST payload to server...");
-    }
-    else
-    {
-        LOG_WARN("IOCTL returned success unexpectedly (bytesReturned=%lu)", bytesReturned);
-    }
-
-    CloseHandle(hDevice);
-    printf(" [*] Step 3: Please check the backend receiver for reported exception data.\n");
-    printf("=======================================================\n\n");
-    return true;
-}
-#endif // !SINGLE_MODE
-
 static HANDLE OpenTargetDriverDevice(bool singleModeActive, const DRV_BOOT_CONFIG_EX *cfgEx)
 {
     if (singleModeActive)
@@ -1229,11 +1149,7 @@ int wmain(int argc, wchar_t *argv[])
     bool reloadRequested = false;
     bool unloadRequested = false;
     bool unloadAll = false;
-#ifdef SINGLE_MODE
     bool singleMode = true;
-#else
-    bool singleMode = false;
-#endif
     bool singleExplicit = false;
     bool testShmRequested = false;
     uint64_t testShmPid = 0;
@@ -1381,30 +1297,7 @@ int wmain(int argc, wchar_t *argv[])
     }
 #endif
 
-#if !defined(SINGLE_MODE)
-    // ---- 驱动异常上报链路测试分支 ----
-    for (int i = 1; i < argc; i++)
-    {
-        if (_wcsicmp(argv[i], L"--test-report") == 0 || _wcsicmp(argv[i], L"-tr") == 0)
-        {
-            char targetUrl[128] = "https://112.5.37.106:4000/api/tg";
-            if (i + 1 < argc && argv[i + 1][0] != L'-')
-            {
-                WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, targetUrl, sizeof(targetUrl), NULL, NULL);
-            }
-            bool res = TestTriggerDriverReport(targetUrl);
-            if (interactive)
-            {
-                printf("\nPress any key to exit...");
-                fflush(stdout);
-                getchar();
-            }
-            return res ? 0 : 1;
-        }
-    }
-#endif // !SINGLE_MODE
-
-    // ---- 2. 解析命令行参数并确定 mswsk.sys 路径与宿主驱动及通信配置 ----
+    // ---- 2. 解析命令行参数并确定驱动路径 ----
     wchar_t drvPath[MAX_PATH] = {};
     wchar_t hostDrvName[MAX_PATH] = L"nvlddmkm.sys"; // 默认首选 NVIDIA 显卡驱动宿主 (体积极大/节区充裕/规避审计)
     bool hostExplicit = false;
@@ -1923,30 +1816,6 @@ int wmain(int argc, wchar_t *argv[])
     if (drvPath[0] == 0)
     {
         swprintf_s(drvPath, L"%si225v.sys", exeDir);
-        if (singleMode && GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
-        {
-            wchar_t singleDirPath[MAX_PATH] = {};
-            swprintf_s(singleDirPath, L"%sSingleMode\\i225v.sys", exeDir);
-            if (GetFileAttributesW(singleDirPath) != INVALID_FILE_ATTRIBUTES)
-            {
-                wcscpy_s(drvPath, singleDirPath);
-            }
-        }
-#if !defined(SINGLE_MODE)
-        if (!singleMode && GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
-        {
-            swprintf_s(drvPath, L"%smswsk.sys", exeDir);
-            if (GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
-            {
-                wchar_t llvmPath[MAX_PATH] = {};
-                swprintf_s(llvmPath, L"%smswsk_llvm.sys", exeDir);
-                if (GetFileAttributesW(llvmPath) != INVALID_FILE_ATTRIBUTES)
-                {
-                    wcscpy_s(drvPath, llvmPath);
-                }
-            }
-        }
-#endif
     }
     if (!singleMode)
     {
@@ -2148,21 +2017,8 @@ int wmain(int argc, wchar_t *argv[])
         if (attr == INVALID_FILE_ATTRIBUTES)
         {
             LOG_ERR("Driver file not found: %ls (GLE=%lu)", drvPath, GetLastError());
-#ifdef SINGLE_MODE
-            printf("\nUsage: loader.exe [i225v.sys] [--single] [--force] [--reload] [--unload] [--unload-all] "
+            printf("\nUsage: loader.exe [i225v.sys] [--force] [--reload] [--unload] [--unload-all] "
                    "[--test-shm [pid]] [--test-key] [--test-topmost] [--non-interactive]\n");
-#elif ENABLE_TRANSPORT_MODES
-            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | i225v.sys] [--single] [-h host.sys] "
-                   "[--tcp [port] | --udp [port] | --usb] [-t token] [--force] [--reload] [--unload] "
-                   "[--unload-all] [--test-shm [pid]] [--test-key] [--test-topmost] [--non-interactive] "
-                   "[--api-url <url>] [--login-url <url>] [--report-url <url>] [--test-report [url]] [--test-wx [alias] "
-                   "[chatroom]]\n");
-#else
-            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | i225v.sys] [--single] [-h host.sys] [-t token] "
-                   "[--force] [--reload] [--unload] [--unload-all] [--test-shm [pid]] [--test-key] [--test-topmost] "
-                   "[--non-interactive] [--api-url <url>] [--login-url <url>] [--report-url <url>] "
-                   "[--test-report [url]] [--test-wx [alias] [chatroom]]\n");
-#endif
             if (interactive)
             {
                 printf("Press any key to exit...");

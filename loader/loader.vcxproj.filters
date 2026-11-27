@@ -9,10 +9,6 @@
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
       <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>
     </Filter>
-    <Filter Include="资源与工具">
-      <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
-      <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms;py;asm;md</Extensions>
-    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp">
@@ -23,34 +19,14 @@
     <ClInclude Include="loader_common.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="manual_map.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="phys_walk.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="shellcode_builder.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="whql_io.h">
+    <ClInclude Include="scm_loader.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="single_shm_client.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="..\SingleMode\SingleShmAbi.h">
+    <ClInclude Include="..\Core\SingleShmAbi.h">
       <Filter>头文件</Filter>
     </ClInclude>
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="extract_shellcode.py">
-      <Filter>资源与工具</Filter>
-    </None>
-    <None Include="README.md">
-      <Filter>资源与工具</Filter>
-    </None>
-    <None Include="shellcode.asm">
-      <Filter>资源与工具</Filter>
-    </None>
   </ItemGroup>
 </Project>

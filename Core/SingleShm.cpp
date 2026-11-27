@@ -1,9 +1,9 @@
-﻿#include "SingleShm.h"
+#include "SingleShm.h"
 #include "KeyboardInput.h"
 #include "LeechCoreEngine.h"
 #include "MachenikeString.h"
 #include "SingleAuth.h"
-#include "SingleMain.h"
+#include "Main.h"
 #include "Utils.h"
 #include <intrin.h>
 
@@ -161,7 +161,7 @@ static ULONG64 ResolveChannelTargetCr3(MK_SHM_CHANNEL *ch, ULONG64 pid, ULONG64 
         return 0;
 
     ULONG64 cr3 = 0;
-    SingleMain::ResolveTargetProcessInfo(pid, &cr3, pOutBase);
+    DriverMain::ResolveTargetProcessInfo(pid, &cr3, pOutBase);
     return cr3;
 }
 
@@ -231,7 +231,7 @@ static VOID ExecuteLaneRequest(MK_SHM_CHANNEL *ch, ULONG laneIdx)
     {
         ULONG64 newCr3 = 0;
         ULONG64 newBase = 0;
-        SingleMain::ResolveTargetProcessInfo(localReq.Pid, &newCr3, &newBase);
+        DriverMain::ResolveTargetProcessInfo(localReq.Pid, &newCr3, &newBase);
         if (newCr3 != 0)
         {
             if (localReq.Cr3 != 0 && localReq.Cr3 != newCr3)

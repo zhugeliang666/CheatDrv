@@ -7,23 +7,11 @@
     <Filter Include="Security">
       <UniqueIdentifier>{E0C5B002-2222-4444-8888-A00000000002}</UniqueIdentifier>
     </Filter>
-    <Filter Include="Diagnostics">
-      <UniqueIdentifier>{E0C5B003-3333-4444-8888-A00000000003}</UniqueIdentifier>
-    </Filter>
     <Filter Include="Memory">
       <UniqueIdentifier>{E0C5B004-4444-4444-8888-A00000000004}</UniqueIdentifier>
     </Filter>
-    <Filter Include="Transport">
-      <UniqueIdentifier>{E0C5B005-5555-4444-8888-A00000000005}</UniqueIdentifier>
-    </Filter>
     <Filter Include="Stealth">
       <UniqueIdentifier>{E0C5B006-6666-4444-8888-A00000000006}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Games">
-      <UniqueIdentifier>{E0C5B007-7777-4444-8888-A00000000007}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="SingleMode">
-      <UniqueIdentifier>{E0C5B008-8888-4444-8888-A00000000008}</UniqueIdentifier>
     </Filter>
     <Filter Include="Input">
       <UniqueIdentifier>{E0C5B009-9999-4444-8888-A00000000009}</UniqueIdentifier>
@@ -31,22 +19,19 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Main.cpp" />
-    <ClCompile Include="SingleMode\SingleMain.cpp">
-      <Filter>SingleMode</Filter>
-    </ClCompile>
-    <ClCompile Include="SingleMode\SingleShm.cpp">
-      <Filter>SingleMode</Filter>
-    </ClCompile>
-    <ClCompile Include="Input\KeyboardInput.cpp">
-      <Filter>Input</Filter>
-    </ClCompile>
-    <ClCompile Include="Core\DriverCore.cpp">
+    <ClCompile Include="Core\SingleShm.cpp">
       <Filter>Core</Filter>
     </ClCompile>
     <ClCompile Include="Core\SEHHandler.cpp">
       <Filter>Core</Filter>
     </ClCompile>
-    <ClCompile Include="Security\DrvSecurity.cpp">
+    <ClCompile Include="Input\KeyboardInput.cpp">
+      <Filter>Input</Filter>
+    </ClCompile>
+    <ClCompile Include="Memory\LeechCoreEngine.cpp">
+      <Filter>Memory</Filter>
+    </ClCompile>
+    <ClCompile Include="Security\SingleAuth.cpp">
       <Filter>Security</Filter>
     </ClCompile>
     <ClCompile Include="Security\Utils.cpp">
@@ -58,68 +43,17 @@
     <ClCompile Include="Security\PayloadDecryptor.cpp">
       <Filter>Security</Filter>
     </ClCompile>
-    <ClCompile Include="Diagnostics\ExceptionReporter.cpp">
-      <Filter>Diagnostics</Filter>
-    </ClCompile>
-    <ClCompile Include="Memory\LeechCoreEngine.cpp">
-      <Filter>Memory</Filter>
-    </ClCompile>
-    <ClCompile Include="Memory\RpcDispatcher.cpp">
-      <Filter>Memory</Filter>
-    </ClCompile>
-    <ClCompile Include="Stealth\StealthReloc.cpp">
-      <Filter>Stealth</Filter>
-    </ClCompile>
-    <ClCompile Include="Stealth\WfpBypass.cpp">
-      <Filter>Stealth</Filter>
-    </ClCompile>
-    <ClCompile Include="Stealth\NetMonitor.cpp">
-      <Filter>Stealth</Filter>
-    </ClCompile>
-    <ClCompile Include="Stealth\UsbMonitor.cpp">
-      <Filter>Stealth</Filter>
-    </ClCompile>
-    <ClCompile Include="Stealth\ApiMonitor.cpp">
-      <Filter>Stealth</Filter>
-    </ClCompile>
     <ClCompile Include="Stealth\VtEngine.cpp">
       <Filter>Stealth</Filter>
     </ClCompile>
     <ClCompile Include="vt\VtResidentPayload\hooks\hde64.c" />
-    <ClCompile Include="Transport\TransportManager.cpp">
-      <Filter>Transport</Filter>
-    </ClCompile>
-    <ClCompile Include="Transport\wsk_server.c">
-      <Filter>Transport</Filter>
-    </ClCompile>
-    <ClCompile Include="Transport\udp_server.c">
-      <Filter>Transport</Filter>
-    </ClCompile>
-    <ClCompile Include="Transport\eth_server.cpp">
-      <Filter>Transport</Filter>
-    </ClCompile>
-    <ClCompile Include="Transport\udp_discovery.c">
-      <Filter>Transport</Filter>
-    </ClCompile>
-    <ClCompile Include="Transport\usb_server.c">
-      <Filter>Transport</Filter>
-    </ClCompile>
-    <ClCompile Include="Transport\usb_hub.c">
-      <Filter>Transport</Filter>
-    </ClCompile>
-    <ClCompile Include="Stealth\EtwMonitor.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Main.h" />
     <ClInclude Include="Core\Common.h">
       <Filter>Core</Filter>
     </ClInclude>
-    <ClInclude Include="SingleMode\SingleMain.h">
-      <Filter>SingleMode</Filter>
-    </ClInclude>
-    <ClInclude Include="Input\KeyboardInput.h">
-      <Filter>Input</Filter>
-    </ClInclude>
-    <ClInclude Include="Core\DriverCore.h">
+    <ClInclude Include="Core\DbgLog.h">
       <Filter>Core</Filter>
     </ClInclude>
     <ClInclude Include="Core\FrameWork.h">
@@ -128,78 +62,38 @@
     <ClInclude Include="Core\MachenikeString.h">
       <Filter>Core</Filter>
     </ClInclude>
+    <ClInclude Include="Core\SingleShm.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core\SingleShmAbi.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Core\StackSpoofConfig.h">
+      <Filter>Core</Filter>
+    </ClInclude>
     <ClInclude Include="Core\Struct.h">
       <Filter>Core</Filter>
     </ClInclude>
-    <ClInclude Include="Security\DrvSecurity.h">
-      <Filter>Security</Filter>
-    </ClInclude>
-    <ClInclude Include="Security\Utils.h">
-      <Filter>Security</Filter>
-    </ClInclude>
-    <ClInclude Include="Diagnostics\ExceptionReporter.h">
-      <Filter>Diagnostics</Filter>
+    <ClInclude Include="Input\KeyboardInput.h">
+      <Filter>Input</Filter>
     </ClInclude>
     <ClInclude Include="Memory\LeechCoreEngine.h">
-      <Filter>Memory</Filter>
-    </ClInclude>
-    <ClInclude Include="Memory\RpcDispatcher.h">
       <Filter>Memory</Filter>
     </ClInclude>
     <ClInclude Include="Memory\leechrpc_types.h">
       <Filter>Memory</Filter>
     </ClInclude>
-    <ClInclude Include="Stealth\StealthReloc.h">
-      <Filter>Stealth</Filter>
+    <ClInclude Include="Security\DrvSecurity.h">
+      <Filter>Security</Filter>
     </ClInclude>
-    <ClInclude Include="Stealth\DebugShellcodeImage.h">
-      <Filter>Stealth</Filter>
+    <ClInclude Include="Security\SingleAuth.h">
+      <Filter>Security</Filter>
     </ClInclude>
-    <ClInclude Include="Stealth\WfpBypass.h">
-      <Filter>Stealth</Filter>
-    </ClInclude>
-    <ClInclude Include="Stealth\NetMonitor.h">
-      <Filter>Stealth</Filter>
-    </ClInclude>
-    <ClInclude Include="Stealth\UsbMonitor.h">
-      <Filter>Stealth</Filter>
-    </ClInclude>
-    <ClInclude Include="Stealth\ApiMonitor.h">
-      <Filter>Stealth</Filter>
+    <ClInclude Include="Security\Utils.h">
+      <Filter>Security</Filter>
     </ClInclude>
     <ClInclude Include="Stealth\VtEngine.h">
       <Filter>Stealth</Filter>
     </ClInclude>
-    <ClInclude Include="Transport\TransportManager.h">
-      <Filter>Transport</Filter>
-    </ClInclude>
-    <ClInclude Include="Transport\wsk_server.h">
-      <Filter>Transport</Filter>
-    </ClInclude>
-    <ClInclude Include="Transport\udp_server.h">
-      <Filter>Transport</Filter>
-    </ClInclude>
-    <ClInclude Include="Transport\eth_server.h">
-      <Filter>Transport</Filter>
-    </ClInclude>
-    <ClInclude Include="Transport\udp_discovery.h">
-      <Filter>Transport</Filter>
-    </ClInclude>
-    <ClInclude Include="Transport\usb_server.h">
-      <Filter>Transport</Filter>
-    </ClInclude>
-    <ClInclude Include="Transport\usb_hub.h">
-      <Filter>Transport</Filter>
-    </ClInclude>
-    <ClInclude Include="Stealth\EtwMonitor.h" />
-    <ClInclude Include="Core\StackSpoofConfig.h">
-      <Filter>Core</Filter>
-    </ClInclude>
-    <ClInclude Include="Core\DbgLog.h">
-      <Filter>Core</Filter>
-    </ClInclude>
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="DebugShellcode\generate_embed.py" />
   </ItemGroup>
 </Project>

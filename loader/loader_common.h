@@ -172,30 +172,12 @@ typedef struct _DRV_USER_PAYLOAD_ANCHOR
 #define ENABLE_WECHAT_PARSER_TEST 0
 #endif
 
-// ============================================================
-// 通信传输模式 (TCP / UDP / USB) 与 VT 框架开关配置
-// SINGLE_MODE 编译下强制剥离传输层、微信测试与 VT 框架，专精精简驱动加载 + 4-Lane SHM FastIo 通讯
-// ============================================================
-#ifdef SINGLE_MODE
 #ifndef ENABLE_TRANSPORT_MODES
 #define ENABLE_TRANSPORT_MODES 0
 #endif
+
 #ifndef ENABLE_VT_FRAMEWORK
 #define ENABLE_VT_FRAMEWORK 0
-#endif
-#endif
-
-#ifndef ENABLE_TRANSPORT_MODES
-#define ENABLE_TRANSPORT_MODES 1
-#endif
-
-// ============================================================
-// 全局 VT (VMX-Root Hypervisor) 框架加载与一键迁移开关
-// 1 = 编译并启用 VT 底座一键部署 (mapDriver -> TestDriver -> payloadRuntime) 及全部 mapctl 控制指令
-// 0 = 关闭 VT 底座加载，仅执行原有 CheatDrv 加载流程
-// ============================================================
-#ifndef ENABLE_VT_FRAMEWORK
-#define ENABLE_VT_FRAMEWORK 0 // 最终集成：启用 VtBootstrapDriver + ResidentPayload + Machenike 链路
 #endif
 #ifndef MK_ENABLE_VT_FRAMEWORK
 #define MK_ENABLE_VT_FRAMEWORK ENABLE_VT_FRAMEWORK

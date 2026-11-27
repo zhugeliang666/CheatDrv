@@ -1,7 +1,7 @@
-﻿#pragma once
+#pragma once
 #include <ntddk.h>
 
-class SingleMain
+class DriverMain
 {
   public:
     static NTSTATUS Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegistryPath);

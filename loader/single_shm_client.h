@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "../SingleMode/SingleShmAbi.h"
+#include "../Core/SingleShmAbi.h"
 #include <atomic>
 #include <cstdint>
 #include <cstring>
