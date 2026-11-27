@@ -22,21 +22,12 @@
     <Filter Include="Games">
       <UniqueIdentifier>{E0C5B007-7777-4444-8888-A00000000007}</UniqueIdentifier>
     </Filter>
-    <Filter Include="SingleMode">
-      <UniqueIdentifier>{E0C5B008-8888-4444-8888-A00000000008}</UniqueIdentifier>
-    </Filter>
     <Filter Include="Input">
       <UniqueIdentifier>{E0C5B009-9999-4444-8888-A00000000009}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Main.cpp" />
-    <ClCompile Include="SingleMode\SingleMain.cpp">
-      <Filter>SingleMode</Filter>
-    </ClCompile>
-    <ClCompile Include="SingleMode\SingleShm.cpp">
-      <Filter>SingleMode</Filter>
-    </ClCompile>
     <ClCompile Include="Input\KeyboardInput.cpp">
       <Filter>Input</Filter>
     </ClCompile>
@@ -112,9 +103,6 @@
   <ItemGroup>
     <ClInclude Include="Core\Common.h">
       <Filter>Core</Filter>
-    </ClInclude>
-    <ClInclude Include="SingleMode\SingleMain.h">
-      <Filter>SingleMode</Filter>
     </ClInclude>
     <ClInclude Include="Input\KeyboardInput.h">
       <Filter>Input</Filter>

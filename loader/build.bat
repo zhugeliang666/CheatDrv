@@ -3,8 +3,6 @@ setlocal
 
 set "CONFIG=Release"
 if /i "%~1"=="debug" set "CONFIG=Debug"
-if /i "%~1"=="singlemode" set "CONFIG=SingleMode"
-if /i "%~1"=="single" set "CONFIG=SingleMode"
 if /i "%~1"=="clean" goto do_clean
 
 set "MSBUILD=C:\Program Files\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\amd64\MSBuild.exe"
@@ -22,16 +20,11 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if /i "%CONFIG%"=="SingleMode" (
-    echo [v] Build succeeded: "%~dp0..\bin\SingleMode\loader.exe"
-) else (
-    echo [v] Build succeeded: "%~dp0..\bin\loader.exe"
-)
+echo [v] Build succeeded: "%~dp0..\bin\loader.exe"
 exit /b 0
 
 :do_clean
 echo [*] Cleaning outputs...
-if exist "%~dp0..\bin\SingleMode\loader.exe" del /f /q "%~dp0..\bin\SingleMode\loader.exe"
 if exist "%~dp0..\bin\loader.exe" del /f /q "%~dp0..\bin\loader.exe"
 if exist "%~dp0build" rd /s /q "%~dp0build"
 if exist "%~dp0.vs" rd /s /q "%~dp0.vs"

@@ -172,19 +172,6 @@ typedef struct _DRV_USER_PAYLOAD_ANCHOR
 #define ENABLE_WECHAT_PARSER_TEST 0
 #endif
 
-// ============================================================
-// 通信传输模式 (TCP / UDP / USB) 与 VT 框架开关配置
-// SINGLE_MODE 编译下强制剥离传输层、微信测试与 VT 框架，专精精简驱动加载 + 4-Lane SHM FastIo 通讯
-// ============================================================
-#ifdef SINGLE_MODE
-#ifndef ENABLE_TRANSPORT_MODES
-#define ENABLE_TRANSPORT_MODES 0
-#endif
-#ifndef ENABLE_VT_FRAMEWORK
-#define ENABLE_VT_FRAMEWORK 0
-#endif
-#endif
-
 #ifndef ENABLE_TRANSPORT_MODES
 #define ENABLE_TRANSPORT_MODES 1
 #endif

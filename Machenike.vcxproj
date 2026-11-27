@@ -13,10 +13,6 @@
       <Configuration>ReleaseLLVM</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
-    <ProjectConfiguration Include="SingleMode|x64">
-      <Configuration>SingleMode</Configuration>
-      <Platform>x64</Platform>
-    </ProjectConfiguration>
     <ProjectConfiguration Include="Debug|ARM64">
       <Configuration>Debug</Configuration>
       <Platform>ARM64</Platform>
@@ -55,14 +51,6 @@
     <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseLLVM|x64'" Label="Configuration">
-    <TargetVersion>Windows10</TargetVersion>
-    <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
-    <ConfigurationType>Driver</ConfigurationType>
-    <DriverType>WDM</DriverType>
-    <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'" Label="Configuration">
     <TargetVersion>Windows10</TargetVersion>
     <UseDebugLibraries>false</UseDebugLibraries>
     <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
@@ -129,14 +117,6 @@
     <LinkToolPath>E:\Project\llvm-msvc-ex\install-release-64\bin</LinkToolPath>
     <TrackFileAccess>false</TrackFileAccess>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">
-    <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
-    <EnableInf2cat>false</EnableInf2cat>
-    <TargetName>i225v</TargetName>
-    <SingleNoAuth Condition="'$(SingleNoAuth)' == ''">0</SingleNoAuth>
-    <OutDir Condition="'$(SingleNoAuth)' != '1'">$(ProjectDir)bin\SingleMode\</OutDir>
-    <OutDir Condition="'$(SingleNoAuth)' == '1'">$(ProjectDir)bin\SingleModeDebug\</OutDir>
-  </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
     <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
     <TargetName>i225v</TargetName>
@@ -152,7 +132,7 @@
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
     </DriverSign>
     <ClCompile>
-      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)SingleMode;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
       <TreatWarningAsError>false</TreatWarningAsError>
       <BufferSecurityCheck>false</BufferSecurityCheck>
       <ControlFlowGuard>false</ControlFlowGuard>
@@ -184,7 +164,7 @@
       <AdditionalOptions>%(AdditionalOptions) /IGNORE:4216</AdditionalOptions>
     </Link>
     <ClCompile>
-      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)SingleMode;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
       <BufferSecurityCheck>false</BufferSecurityCheck>
       <ControlFlowGuard>false</ControlFlowGuard>
       <LanguageStandard>Default</LanguageStandard>
@@ -207,7 +187,7 @@
       <AdditionalOptions>%(AdditionalOptions) /MERGE:.vm=.text /IGNORE:4216</AdditionalOptions>
     </Link>
     <ClCompile>
-      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)SingleMode;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
       <BufferSecurityCheck>false</BufferSecurityCheck>
       <ControlFlowGuard>false</ControlFlowGuard>
       <LanguageStandard>Default</LanguageStandard>
@@ -216,49 +196,14 @@
       <AdditionalOptions>-mllvm --string-obfus -mllvm --sub -Xclang -mno-stack-arg-probe -mstack-probe-size=9999999 -Wno-missing-field-initializers -Wno-unused-but-set-variable /Gs9999999 /utf-8 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">
-    <DriverSign>
-      <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
-    </DriverSign>
-    <Link>
-      <GenerateMapFile>true</GenerateMapFile>
-      <GenerateDebugInformation>false</GenerateDebugInformation>
-      <EntryPointSymbol>DriverEntry</EntryPointSymbol>
-      <AdditionalDependencies>$(ProjectDir)VMProtectDDK64.lib;ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <RandomizedBaseAddress>true</RandomizedBaseAddress>
-      <DataExecutionPrevention>true</DataExecutionPrevention>
-      <FixedBaseAddress>false</FixedBaseAddress>
-      <AdditionalOptions>%(AdditionalOptions) /IGNORE:4216</AdditionalOptions>
-    </Link>
-    <ClCompile>
-      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)SingleMode;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
-      <BufferSecurityCheck>false</BufferSecurityCheck>
-      <ControlFlowGuard>false</ControlFlowGuard>
-      <LanguageStandard>Default</LanguageStandard>
-      <TreatWarningAsError>false</TreatWarningAsError>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);SINGLE_MODE=1;NO_AUTH=$(SingleNoAuth)</PreprocessorDefinitions>
-      <AdditionalOptions>%(AdditionalOptions) /Gs9999999 /utf-8</AdditionalOptions>
-    </ClCompile>
-  </ItemDefinitionGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Main.cpp" />
-    <ClCompile Include="SingleMode\SingleMain.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'!='SingleMode|x64'">true</ExcludedFromBuild>
-    </ClCompile>
-    <ClCompile Include="SingleMode\SingleAuth.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'!='SingleMode|x64'">true</ExcludedFromBuild>
-    </ClCompile>
-    <ClCompile Include="SingleMode\SingleShm.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'!='SingleMode|x64'">true</ExcludedFromBuild>
-    </ClCompile>
     <ClCompile Include="Input\KeyboardInput.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'!='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Core\DriverCore.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Core\SEHHandler.cpp" />
     <ClCompile Include="Security\Utils.cpp" />
@@ -266,59 +211,42 @@
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='ReleaseLLVM|x64'">-mllvm --const-obfus -mllvm --sub -mllvm --bcf -mllvm --bcf_prob=70 -mllvm --mba-subs -mllvm --mba-prob=80 -mllvm --bcf_loop=1 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="Transport\wsk_server.c">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Memory\RpcDispatcher.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Memory\LeechCoreEngine.cpp" />
     <ClCompile Include="Transport\TransportManager.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Transport\usb_server.c">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Transport\usb_hub.c">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Transport\udp_discovery.c">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Transport\udp_server.c">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Transport\eth_server.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Transport\miniport_direct.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Stealth\StealthReloc.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='ReleaseLLVM|x64'">-mllvm --const-obfus -mllvm --sub -mllvm --bcf -mllvm --bcf_prob=70 -mllvm --mba-subs -mllvm --mba-prob=80 -mllvm --bcf_loop=1 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="Stealth\WfpBypass.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Stealth\NetMonitor.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Stealth\UsbMonitor.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Stealth\ApiMonitor.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Stealth\EtwMonitor.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Stealth\VtEngine.cpp" />
     <ClCompile Include="vt\VtResidentPayload\hooks\hde64.c" />
     <ClCompile Include="Diagnostics\ExceptionReporter.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="Security\DrvSecurity.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SingleMode|x64'">true</ExcludedFromBuild>
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='ReleaseLLVM|x64'">-mllvm --const-obfus -mllvm --sub -mllvm --mba-subs -mllvm --mba-prob=80 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="Security\PayloadDecryptor.cpp">
@@ -327,10 +255,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Core\Common.h" />
-    <ClInclude Include="SingleMode\SingleMain.h" />
-    <ClInclude Include="SingleMode\SingleAuth.h" />
-    <ClInclude Include="SingleMode\SingleShm.h" />
-    <ClInclude Include="SingleMode\SingleShmAbi.h" />
     <ClInclude Include="Input\KeyboardInput.h" />
     <ClInclude Include="Core\DbgLog.h" />
     <ClInclude Include="Core\DriverCore.h" />
