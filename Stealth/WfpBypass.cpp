@@ -386,12 +386,46 @@ static PVOID *WfpBypass_FindCalloutTable(_In_ ULONG_PTR funcAddr, _In_ ULONG_PTR
 static LARGE_INTEGER g_AceFirstSeenTime = {0};
 static volatile LONG g_UnprotectedCalloutCount = 0;
 
+#if (WFP_ENABLE_CALLOUT_REPLACE == 0)
+typedef struct _WFP_DETECTED_CALLOUT_RECORD
+{
+    PVOID pField;
+    PVOID origFn;
+} WFP_DETECTED_CALLOUT_RECORD;
+
+#define WFP_MAX_REPORTED_DETECTS 64
+static WFP_DETECTED_CALLOUT_RECORD g_ReportedDetects[WFP_MAX_REPORTED_DETECTS];
+static volatile LONG g_ReportedDetectCount = 0;
+#endif
+
 static BOOLEAN InstallSlot(PVOID *pField, PVOID cur)
 {
 #if (WFP_ENABLE_CALLOUT_REPLACE == 0)
-    UNREFERENCED_PARAMETER(pField);
-    UNREFERENCED_PARAMETER(cur);
-    DBG("WfpBypass W2: [DETECT ONLY] Matched ACE callback 0x%p, replace skipped", cur);
+    LONG cnt = g_ReportedDetectCount;
+    for (LONG i = 0; i < cnt && i < WFP_MAX_REPORTED_DETECTS; i++)
+    {
+        if (g_ReportedDetects[i].pField == (PVOID)pField && g_ReportedDetects[i].origFn == cur)
+        {
+            return TRUE;
+        }
+    }
+
+    if (cnt < WFP_MAX_REPORTED_DETECTS)
+    {
+        g_ReportedDetects[cnt].pField = (PVOID)pField;
+        g_ReportedDetects[cnt].origFn = cur;
+        InterlockedExchange(&g_ReportedDetectCount, cnt + 1);
+    }
+
+    WCHAR modName[32] = {0};
+    ULONG_PTR modBase = 0, rva = 0;
+    ResolveAceModuleInfo((ULONG_PTR)cur, modName, &modBase, &rva);
+    DBG("WfpBypass W2: [DETECT ONLY] New ACE Callout #%ld Mod=%ws Base=0x%p Fn=0x%p (+0x%llX) Field=0x%p",
+        cnt + 1, modName[0] ? modName : L"ACE", (PVOID)modBase, cur, rva, (PVOID)pField);
+
+    ExceptionReporter::ReportFormat("NetMonitor::WfpDetected", STATUS_SUCCESS,
+        "WFP Detect: Mod=%ws Base=0x%p Fn=0x%p (+0x%llX) Field=0x%p (#%ld)",
+        modName[0] ? modName : L"ACE", (PVOID)modBase, cur, rva, (PVOID)pField, cnt + 1);
     return TRUE;
 #else
     LONG idx = InterlockedIncrement(&g_SlotCount) - 1;
@@ -1131,9 +1165,7 @@ NTSTATUS WfpBypass::Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
         DBG("  -> Active Target: [%lu] %ws [0x%p-0x%p]", m + 1, g_AceModules[m].Name, (PVOID)g_AceModules[m].Base,
             (PVOID)g_AceModules[m].End);
     }
-    ExceptionReporter::ReportFormat("NetMonitor::WfpDetected", STATUS_SUCCESS,
-        "WFP Detect: Found %ld Callouts across %lu ACE Mods (#%ld)",
-        detected, g_AceModuleCount, curAttempt);
+    /* 仅检测模式下，每个不同 Callout 已在 InstallSlot 中去重并附带模块地址精确上报，此处不再重复汇总上报 */
     /* 仅检测模式下重置锁，允许后台工作项继续周期性心跳探测 */
     InterlockedExchange(&g_W2Init, 0);
     return STATUS_SUCCESS;
@@ -1158,6 +1190,10 @@ VOID WfpBypass::Cleanup(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
     UserVar->Func.RtlZeroMemory(g_Slots, sizeof(g_Slots));
     InterlockedExchange(&g_SlotCount, 0);
     InterlockedExchange(&g_UnprotectedCalloutCount, 0);
+#if (WFP_ENABLE_CALLOUT_REPLACE == 0)
+    UserVar->Func.RtlZeroMemory(g_ReportedDetects, sizeof(g_ReportedDetects));
+    InterlockedExchange(&g_ReportedDetectCount, 0);
+#endif
     g_WfpUserVar = NULL;
     DBG("WfpBypass W2: Cleanup completed");
 }
@@ -1195,6 +1231,10 @@ VOID WfpBypass::ResetState(VOID)
         }
     }
     RtlZeroMemory(g_Slots, sizeof(g_Slots));
+#if (WFP_ENABLE_CALLOUT_REPLACE == 0)
+    RtlZeroMemory(g_ReportedDetects, sizeof(g_ReportedDetects));
+    InterlockedExchange(&g_ReportedDetectCount, 0);
+#endif
     g_AceFirstSeenTime.QuadPart = 0;
     DBG("WfpBypass W2: State reset for next ACE launch/reload");
 }
