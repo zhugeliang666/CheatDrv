@@ -1,59 +1,138 @@
 ﻿#pragma once
 
 #include "../Core/ShmAbi.h"
+#include "loader_common.h"
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <intrin.h>
 
-#ifndef MK_LOADER_DEVICE_PATH
-#define MK_LOADER_DEVICE_PATH L"\\\\?\\GLOBALROOT\\Device\\MsNetEndpoint"
+#ifndef MK_CTL_SECTION_NAME
+#define MK_CTL_SECTION_NAME L"Global\\MsNetEpCtl_7F2A"
+#define MK_CTL_REQ_EVT_NAME L"Global\\MsNetEpReq_7F2A"
+#define MK_CTL_ACK_EVT_NAME L"Global\\MsNetEpAck_7F2A"
+#define MK_CTL_MUTEX_NAME   L"Global\\MsNetEpMux_7F2A"
 #endif
 
-// Loader 端共享内存通道 POD 上下文 (零堆动态容器成员，严格由 ShmClient 静态方法管理)
+// Loader 端无 IOCTL 共享内存通道 POD 上下文 (纯命名信箱 + 每通道独立内核 Thread + 同步事件)
 struct MK_LOADER_SHM_CTX
 {
-    HANDLE MainHandle;
-    HANDLE LaneHandles[MK_SHM_LANE_COUNT];
-    bool OwnsMainHandle;
+    HANDLE CtrlSection;
+    MK_SHM_CTRL_MAILBOX *CtrlView;
+    HANDLE CtrlReqEvent;
+    HANDLE CtrlAckEvent;
+    HANDLE CtrlMutex;
+    HANDLE WakeEvents[MK_SHM_LANE_COUNT];
+    HANDLE DoneEvents[MK_SHM_LANE_COUNT];
     bool Active;
+    bool DriverStopped;
     uint8_t *Base;
     uint32_t TotalBytes;
     uint32_t LaneCount;
     uint64_t Cookie;
+    uint64_t BootId;
     MK_SHM_LANE_DESC Lanes[MK_SHM_LANE_COUNT];
     uint64_t LaneSeq[MK_SHM_LANE_COUNT];
 };
 
-// 纯静态类：MapleDrv 4-Lane 共享内存 + FastIo 多核直通门铃客户端 (严格零降级、零旧 IOCTL 回退)
+// 纯静态类：MapleDrv 零设备对象/零 IOCTL 4-Lane 共享内存客户端
 class ShmClient
 {
   public:
     static inline uint32_t AlignUp8(uint32_t v) { return (v + 7U) & ~7U; }
 
-    static HANDLE OpenRawDevice()
+    // 探测内核 Control Mailbox 是否就绪
+    static bool IsDriverReady(uint64_t *outBootId = nullptr)
     {
-        return CreateFileW(MK_LOADER_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, MK_CTL_SECTION_NAME);
+        if (!hMap)
+            return false;
+        auto *mb = static_cast<const MK_SHM_CTRL_MAILBOX *>(
+            MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, MK_SHM_PAGE_SIZE));
+        bool ready = false;
+        if (mb)
+        {
+            MemoryBarrier();
+            if (mb->Magic == MK_SHM_CTRL_MAGIC && mb->Version == MK_SHM_CTRL_VERSION &&
+                mb->DriverState == MK_DRV_STATE_READY)
+            {
+                ready = true;
+                if (outBootId)
+                    *outBootId = mb->DriverBootId;
+            }
+            UnmapViewOfFile(mb);
+        }
+        CloseHandle(hMap);
+        return ready;
     }
 
-    static bool Open(MK_LOADER_SHM_CTX *ctx, HANDLE existingMainHandle = INVALID_HANDLE_VALUE, uint32_t regFlags = 0)
+    // 检查活跃通道中的驱动运行状态；若驱动已卸载则返回 false 并置位 DriverStopped
+    static bool IsChannelAlive(MK_LOADER_SHM_CTX *ctx)
+    {
+        if (!ctx || !ctx->Active || !ctx->Base)
+            return false;
+        const auto *hdr = reinterpret_cast<const MK_SHM_GLOBAL_HEADER *>(ctx->Base);
+        const uint32_t st = *reinterpret_cast<const volatile uint32_t *>(&hdr->DriverState);
+        if (st != MK_DRV_STATE_READY)
+        {
+            ctx->DriverStopped = true;
+            return false;
+        }
+        if (ctx->CtrlView)
+        {
+            const uint32_t mst = *reinterpret_cast<const volatile uint32_t *>(&ctx->CtrlView->DriverState);
+            if (mst != MK_DRV_STATE_READY || ctx->CtrlView->DriverBootId != ctx->BootId)
+            {
+                ctx->DriverStopped = true;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool Open(MK_LOADER_SHM_CTX *ctx, const DRV_BOOT_CONFIG_EX *pBootConfigEx = nullptr, uint32_t regFlags = 0)
     {
         if (!ctx)
             return false;
         ZeroCtx(ctx);
 
-        if (existingMainHandle != INVALID_HANDLE_VALUE)
+        ctx->CtrlSection = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, MK_CTL_SECTION_NAME);
+        if (!ctx->CtrlSection)
         {
-            ctx->MainHandle = existingMainHandle;
-            ctx->OwnsMainHandle = false;
+            LOG_ERR("[SHM] OpenFileMappingW(%ls) failed (GLE=%lu)", MK_CTL_SECTION_NAME, GetLastError());
+            return false;
         }
-        else
+
+        ctx->CtrlView = static_cast<MK_SHM_CTRL_MAILBOX *>(
+            MapViewOfFile(ctx->CtrlSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, MK_SHM_PAGE_SIZE));
+        if (!ctx->CtrlView)
         {
-            ctx->MainHandle = OpenRawDevice();
-            if (ctx->MainHandle == INVALID_HANDLE_VALUE)
-                return false;
-            ctx->OwnsMainHandle = true;
+            LOG_ERR("[SHM] MapViewOfFile failed (GLE=%lu)", GetLastError());
+            Close(ctx);
+            return false;
         }
+
+        if (ctx->CtrlView->Magic != MK_SHM_CTRL_MAGIC || ctx->CtrlView->Version != MK_SHM_CTRL_VERSION ||
+            ctx->CtrlView->DriverState != MK_DRV_STATE_READY)
+        {
+            LOG_ERR("[SHM] CtrlView state invalid (Magic=0x%X, Ver=%u, State=%u)",
+                    ctx->CtrlView->Magic, ctx->CtrlView->Version, ctx->CtrlView->DriverState);
+            Close(ctx);
+            return false;
+        }
+        ctx->BootId = ctx->CtrlView->DriverBootId;
+
+        ctx->CtrlReqEvent = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, MK_CTL_REQ_EVT_NAME);
+        ctx->CtrlAckEvent = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, MK_CTL_ACK_EVT_NAME);
+        if (!ctx->CtrlReqEvent || !ctx->CtrlAckEvent)
+        {
+            LOG_ERR("[SHM] OpenEventW failed (Req=%p, Ack=%p, GLE=%lu)",
+                    ctx->CtrlReqEvent, ctx->CtrlAckEvent, GetLastError());
+            Close(ctx);
+            return false;
+        }
+
+        ctx->CtrlMutex = CreateMutexW(nullptr, FALSE, MK_CTL_MUTEX_NAME);
 
         const uint32_t totalBytes =
             MK_SHM_PAGE_SIZE +
@@ -72,55 +151,81 @@ class ShmClient
         ctx->Base = static_cast<uint8_t *>(mem);
         ctx->TotalBytes = totalBytes;
 
-        MK_SHM_REGISTER_REQ req{};
-        req.UserAddress = reinterpret_cast<uint64_t>(mem);
-        req.TotalBytes = totalBytes;
-        req.Flags = regFlags;
+        for (uint32_t l = 0; l < MK_SHM_LANE_COUNT; l++)
+        {
+            ctx->WakeEvents[l] = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            ctx->DoneEvents[l] = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!ctx->WakeEvents[l] || !ctx->DoneEvents[l])
+            {
+                Close(ctx);
+                return false;
+            }
+        }
 
-        MK_SHM_REGISTER_RSP rsp{};
-        DWORD br = 0;
-        const BOOL regOk =
-            DeviceIoControl(ctx->MainHandle, IOCTL_MK_SHM_REGISTER, &req, sizeof(req), &rsp, sizeof(rsp), &br, nullptr);
+        const uint32_t pid = GetCurrentProcessId();
+        const uint32_t devToken = CalcCurrentDynamicToken(pid, pBootConfigEx);
+
+        if (ctx->CtrlMutex)
+            WaitForSingleObject(ctx->CtrlMutex, 5000);
+
+        MK_SHM_CTRL_MAILBOX *mb = ctx->CtrlView;
+        ResetEvent(ctx->CtrlAckEvent);
+
+        const uint64_t nextSeq = (*reinterpret_cast<const volatile uint64_t *>(&mb->CmdSeq)) + 1ULL;
+        mb->Cmd = MK_CTRL_CMD_CONNECT;
+        mb->ClientPid = pid;
+        mb->DevToken = devToken;
+        mb->RegFlags = regFlags;
+        mb->ChannelCookie = 0;
+        mb->ShmAddress = reinterpret_cast<uint64_t>(mem);
+        mb->ShmTotalBytes = totalBytes;
+        mb->LaneCount = MK_SHM_LANE_COUNT;
+        for (uint32_t l = 0; l < MK_SHM_LANE_COUNT; l++)
+        {
+            mb->WakeEventHandles[l] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->WakeEvents[l]));
+            mb->DoneEventHandles[l] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->DoneEvents[l]));
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        *reinterpret_cast<volatile uint64_t *>(&mb->CmdSeq) = nextSeq;
+        MemoryBarrier();
+        SetEvent(ctx->CtrlReqEvent);
+
+        const bool ackOk = WaitMailboxAck(mb, ctx->CtrlAckEvent, nextSeq, 5000);
+        const int32_t st = ackOk ? mb->Status : -1;
+        const uint64_t outCookie = ackOk ? mb->OutCookie : 0;
+        const uint32_t outLanes = ackOk ? mb->OutLaneCount : 0;
+
+        if (ctx->CtrlMutex)
+            ReleaseMutex(ctx->CtrlMutex);
+
         const auto *hdr = reinterpret_cast<const MK_SHM_GLOBAL_HEADER *>(mem);
-        if (!regOk || br < sizeof(rsp) || rsp.ChannelCookie == 0 ||
+        if (!ackOk || st != 0 || outCookie == 0 || outLanes == 0 || outLanes > MK_SHM_LANE_COUNT ||
             hdr->Magic != MK_SHM_MAGIC || hdr->Version != MK_SHM_VERSION ||
             hdr->LaneCount == 0 || hdr->LaneCount > MK_SHM_LANE_COUNT)
         {
-            if (regOk && rsp.ChannelCookie != 0)
-            {
-                DWORD br2 = 0;
-                DeviceIoControl(ctx->MainHandle, IOCTL_MK_SHM_UNREGISTER, nullptr, 0, nullptr, 0, &br2, nullptr);
-            }
+            LOG_ERR("[SHM] CONNECT ack failed (ackOk=%d, status=0x%08X, cookie=0x%llX, outLanes=%u, hdrMagic=0x%X, hdrLanes=%u)",
+                    ackOk ? 1 : 0, (uint32_t)st, outCookie, outLanes, hdr->Magic, hdr->LaneCount);
             Close(ctx);
             return false;
         }
 
-        ctx->Cookie = rsp.ChannelCookie;
+        ctx->Cookie = outCookie;
         ctx->LaneCount = hdr->LaneCount;
-
-        // 强制全数打开独立 Lane 句柄并执行 IOCTL_MK_SHM_BIND，拒绝任何退化降级
         for (uint32_t l = 0; l < ctx->LaneCount; l++)
         {
             ctx->Lanes[l] = hdr->Lanes[l];
             ctx->LaneSeq[l] = 0;
-            HANDLE hL = OpenRawDevice();
-            if (hL == INVALID_HANDLE_VALUE)
-            {
-                Close(ctx);
-                return false;
-            }
-            MK_SHM_BIND_REQ breq{ctx->Cookie};
-            DWORD bbr = 0;
-            if (!DeviceIoControl(hL, IOCTL_MK_SHM_BIND, &breq, sizeof(breq), nullptr, 0, &bbr, nullptr))
-            {
-                CloseHandle(hL);
-                Close(ctx);
-                return false;
-            }
-            ctx->LaneHandles[l] = hL;
         }
-
         ctx->Active = true;
+        return true;
+    }
+
+    static bool PingAndActivateBootConfig(const DRV_BOOT_CONFIG_EX *pBootConfigEx = nullptr)
+    {
+        MK_LOADER_SHM_CTX ctx{};
+        if (!Open(&ctx, pBootConfigEx, 0))
+            return false;
+        Close(&ctx);
         return true;
     }
 
@@ -130,27 +235,73 @@ class ShmClient
             return;
         ctx->Active = false;
 
+        if (ctx->CtrlView && ctx->Cookie != 0 &&
+            ctx->CtrlView->DriverState == MK_DRV_STATE_READY &&
+            ctx->CtrlView->DriverBootId == ctx->BootId &&
+            ctx->CtrlReqEvent && ctx->CtrlAckEvent)
+        {
+            if (ctx->CtrlMutex)
+                WaitForSingleObject(ctx->CtrlMutex, 2000);
+
+            MK_SHM_CTRL_MAILBOX *mb = ctx->CtrlView;
+            ResetEvent(ctx->CtrlAckEvent);
+            const uint64_t nextSeq = (*reinterpret_cast<const volatile uint64_t *>(&mb->CmdSeq)) + 1ULL;
+            mb->Cmd = MK_CTRL_CMD_DISCONNECT;
+            mb->ClientPid = GetCurrentProcessId();
+            mb->ChannelCookie = ctx->Cookie;
+            std::atomic_thread_fence(std::memory_order_release);
+            *reinterpret_cast<volatile uint64_t *>(&mb->CmdSeq) = nextSeq;
+            MemoryBarrier();
+            SetEvent(ctx->CtrlReqEvent);
+            WaitMailboxAck(mb, ctx->CtrlAckEvent, nextSeq, 2000);
+
+            if (ctx->CtrlMutex)
+                ReleaseMutex(ctx->CtrlMutex);
+        }
+
         for (uint32_t l = 0; l < MK_SHM_LANE_COUNT; l++)
         {
-            if (ctx->LaneHandles[l] != INVALID_HANDLE_VALUE && ctx->LaneHandles[l] != nullptr)
-                CloseHandle(ctx->LaneHandles[l]);
-            ctx->LaneHandles[l] = INVALID_HANDLE_VALUE;
+            if (ctx->WakeEvents[l])
+            {
+                CloseHandle(ctx->WakeEvents[l]);
+                ctx->WakeEvents[l] = nullptr;
+            }
+            if (ctx->DoneEvents[l])
+            {
+                CloseHandle(ctx->DoneEvents[l]);
+                ctx->DoneEvents[l] = nullptr;
+            }
             ctx->LaneSeq[l] = 0;
         }
 
-        if (ctx->MainHandle != INVALID_HANDLE_VALUE && ctx->MainHandle != nullptr)
+        if (ctx->CtrlMutex)
         {
-            if (ctx->Cookie != 0)
-            {
-                DWORD br = 0;
-                DeviceIoControl(ctx->MainHandle, IOCTL_MK_SHM_UNREGISTER, nullptr, 0, nullptr, 0, &br, nullptr);
-            }
-            if (ctx->OwnsMainHandle)
-                CloseHandle(ctx->MainHandle);
+            CloseHandle(ctx->CtrlMutex);
+            ctx->CtrlMutex = nullptr;
         }
-        ctx->MainHandle = INVALID_HANDLE_VALUE;
-        ctx->OwnsMainHandle = false;
+        if (ctx->CtrlReqEvent)
+        {
+            CloseHandle(ctx->CtrlReqEvent);
+            ctx->CtrlReqEvent = nullptr;
+        }
+        if (ctx->CtrlAckEvent)
+        {
+            CloseHandle(ctx->CtrlAckEvent);
+            ctx->CtrlAckEvent = nullptr;
+        }
+        if (ctx->CtrlView)
+        {
+            UnmapViewOfFile(ctx->CtrlView);
+            ctx->CtrlView = nullptr;
+        }
+        if (ctx->CtrlSection)
+        {
+            CloseHandle(ctx->CtrlSection);
+            ctx->CtrlSection = nullptr;
+        }
+
         ctx->Cookie = 0;
+        ctx->BootId = 0;
         ctx->LaneCount = 0;
 
         if (ctx->Base)
@@ -162,14 +313,17 @@ class ShmClient
     }
 
     static bool Commit(MK_LOADER_SHM_CTX *ctx, uint32_t laneIdx, const MK_SHM_LANE_REQ *req, MK_SHM_LANE_RSP *outRsp,
-                       uint64_t *outCallUs = nullptr)
+                       uint64_t *outCallUs = nullptr, uint32_t timeoutMs = 5000)
     {
-        if (!ctx || !ctx->Active || !ctx->Base || laneIdx >= ctx->LaneCount ||
-            ctx->LaneHandles[laneIdx] == INVALID_HANDLE_VALUE || !req)
+        if (!IsChannelAlive(ctx) || laneIdx >= ctx->LaneCount || !req || !ctx->WakeEvents[laneIdx])
             return false;
 
+        auto *hdr = reinterpret_cast<const MK_SHM_GLOBAL_HEADER *>(ctx->Base);
         auto *ctrl = reinterpret_cast<MK_SHM_LANE_CTRL *>(ctx->Base + ctx->Lanes[laneIdx].LaneOffset);
         const uint64_t seq = ++ctx->LaneSeq[laneIdx];
+
+        if (ctx->DoneEvents[laneIdx])
+            ResetEvent(ctx->DoneEvents[laneIdx]);
 
         ctrl->Req.Op = req->Op;
         ctrl->Req.Flags = req->Flags;
@@ -180,15 +334,60 @@ class ShmClient
         ctrl->Req.AuxParam = req->AuxParam;
         memcpy(ctrl->Req.Inline, req->Inline, sizeof(ctrl->Req.Inline));
         std::atomic_thread_fence(std::memory_order_release);
-        ctrl->Req.ReqSeq = seq;
+        *reinterpret_cast<volatile uint64_t *>(&ctrl->Req.ReqSeq) = seq;
+        MemoryBarrier();
+
+        const uint32_t ws = *reinterpret_cast<const volatile uint32_t *>(&ctrl->WorkerState);
+        if (ws != MK_SHM_WORKER_RUNNING)
+            SetEvent(ctx->WakeEvents[laneIdx]);
 
         LARGE_INTEGER freq{}, t0{}, t1{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
 
-        DWORD br = 0;
-        const BOOL ok = DeviceIoControl(ctx->LaneHandles[laneIdx], IOCTL_MK_SHM_COMMIT_LANE(laneIdx), nullptr, 0,
-                                        nullptr, 0, &br, nullptr);
+        bool completed = false;
+        const bool expectSlow = (req->Flags & MK_SHM_FLAG_NEED_DONE_EVT) != 0;
+        if (!expectSlow)
+        {
+            for (int spin = 0; spin < 1200; spin++)
+            {
+                if (*reinterpret_cast<const volatile uint64_t *>(&ctrl->Rsp.AckSeq) == seq)
+                {
+                    completed = true;
+                    break;
+                }
+                if (*reinterpret_cast<const volatile uint32_t *>(&hdr->DriverState) != MK_DRV_STATE_READY)
+                {
+                    ctx->DriverStopped = true;
+                    break;
+                }
+                _mm_pause();
+            }
+        }
+
+        if (!completed && !ctx->DriverStopped && ctx->DoneEvents[laneIdx])
+        {
+            InterlockedExchange(reinterpret_cast<volatile LONG *>(&ctrl->WaiterState), 1);
+            MemoryBarrier();
+            const DWORD deadline = GetTickCount() + timeoutMs;
+            while (*reinterpret_cast<const volatile uint64_t *>(&ctrl->Rsp.AckSeq) != seq)
+            {
+                if (*reinterpret_cast<const volatile uint32_t *>(&hdr->DriverState) != MK_DRV_STATE_READY)
+                {
+                    ctx->DriverStopped = true;
+                    break;
+                }
+                if (*reinterpret_cast<const volatile uint32_t *>(&ctrl->WorkerState) == MK_SHM_WORKER_SLEEPING)
+                    SetEvent(ctx->WakeEvents[laneIdx]);
+
+                WaitForSingleObject(ctx->DoneEvents[laneIdx], 20);
+                if (static_cast<int32_t>(GetTickCount() - deadline) >= 0)
+                    break;
+            }
+            InterlockedExchange(reinterpret_cast<volatile LONG *>(&ctrl->WaiterState), 0);
+            completed = (*reinterpret_cast<const volatile uint64_t *>(&ctrl->Rsp.AckSeq) == seq);
+        }
+
         QueryPerformanceCounter(&t1);
         if (outCallUs)
         {
@@ -198,12 +397,28 @@ class ShmClient
         }
 
         std::atomic_thread_fence(std::memory_order_acquire);
-        if (!ok || ctrl->Rsp.AckSeq != seq)
+        if (!completed || ctrl->Rsp.AckSeq != seq)
             return false;
 
         if (outRsp)
             *outRsp = ctrl->Rsp;
         return ctrl->Rsp.Status == 0;
+    }
+
+    static bool AuthHeartbeat(MK_LOADER_SHM_CTX *ctx)
+    {
+        MK_SHM_LANE_REQ req{};
+        req.Op = MK_SHM_OP_AUTH_HEARTBEAT;
+        req.Flags = MK_SHM_FLAG_NEED_DONE_EVT;
+        req.Pid = GetCurrentProcessId();
+        MK_SHM_AUTH_HEARTBEAT_REQ hb{};
+        hb.ClientChallenge = __rdtsc() ^ (static_cast<uint64_t>(GetCurrentProcessId()) << 17) ^ 0xA5A55A5A12345678ULL;
+        if (hb.ClientChallenge == 0)
+            hb.ClientChallenge = 1;
+        hb.ClientResponse = 0;
+        memcpy(req.Inline, &hb, sizeof(hb));
+        MK_SHM_LANE_RSP rsp{};
+        return Commit(ctx, 2u, &req, &rsp);
     }
 
     static bool QueryCr3(MK_LOADER_SHM_CTX *ctx, uint64_t pid, uint64_t *outCr3, uint64_t *outBase)
@@ -318,23 +533,34 @@ class ShmClient
         return true;
     }
 
-    static bool SendKeyNoWait(MK_LOADER_SHM_CTX *ctx, const void *keyReq16)
+    static bool SendKey(MK_LOADER_SHM_CTX *ctx, const void *keyReq16, uint32_t holdMs = 0, uint16_t flags = 0)
     {
         if (!keyReq16)
             return false;
+        const bool needWait = (holdMs > 0) || ((flags & 0x8000u) != 0);
         MK_SHM_LANE_REQ req{};
         req.Op = MK_SHM_OP_SEND_KEY_NOWAIT;
+        req.Flags = needWait ? MK_SHM_FLAG_NEED_DONE_EVT : 0U;
         memcpy(req.Inline, keyReq16, 16);
-        return Commit(ctx, 2u, &req, nullptr);
+        const uint32_t timeoutMs = needWait ? (holdMs + 5000U) : 5000U;
+        return Commit(ctx, 2u, &req, nullptr, nullptr, timeoutMs);
     }
 
-    static bool SendMouseNoWait(MK_LOADER_SHM_CTX *ctx, const void *mouseReq24)
+    static bool SendMouse(MK_LOADER_SHM_CTX *ctx, const void *mouseReq24, bool waitDone = false)
     {
         if (!mouseReq24)
             return false;
         MK_SHM_LANE_REQ req{};
         req.Op = MK_SHM_OP_SEND_MOUSE_NOWAIT;
+        req.Flags = waitDone ? MK_SHM_FLAG_NEED_DONE_EVT : 0U;
         memcpy(req.Inline, mouseReq24, 24);
+        return Commit(ctx, 2u, &req, nullptr);
+    }
+
+    static bool CloseInputDevice(MK_LOADER_SHM_CTX *ctx)
+    {
+        MK_SHM_LANE_REQ req{};
+        req.Op = MK_SHM_OP_CLOSE_INPUT_DEVICE;
         return Commit(ctx, 2u, &req, nullptr);
     }
 
@@ -357,11 +583,24 @@ class ShmClient
     }
 
   private:
+    static bool WaitMailboxAck(const MK_SHM_CTRL_MAILBOX *mb, HANDLE hAckEvt, uint64_t seq, uint32_t timeoutMs)
+    {
+        const DWORD deadline = GetTickCount() + timeoutMs;
+        while (*reinterpret_cast<const volatile uint64_t *>(&mb->AckSeq) != seq)
+        {
+            if (*reinterpret_cast<const volatile uint32_t *>(&mb->DriverState) != MK_DRV_STATE_READY)
+                return false;
+            WaitForSingleObject(hAckEvt, 25);
+            if (*reinterpret_cast<const volatile uint64_t *>(&mb->AckSeq) == seq)
+                break;
+            if (static_cast<int32_t>(GetTickCount() - deadline) >= 0)
+                return false;
+        }
+        return true;
+    }
+
     static void ZeroCtx(MK_LOADER_SHM_CTX *ctx)
     {
         memset(ctx, 0, sizeof(*ctx));
-        ctx->MainHandle = INVALID_HANDLE_VALUE;
-        for (uint32_t i = 0; i < MK_SHM_LANE_COUNT; i++)
-            ctx->LaneHandles[i] = INVALID_HANDLE_VALUE;
     }
 };

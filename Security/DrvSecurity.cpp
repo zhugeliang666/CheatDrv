@@ -107,7 +107,7 @@ ULONG DrvSecurity::CalcToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONGLON
 BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONGLONG Counter, IN ULONG ProcessId,
                                    IN ULONG CurrentToken, IN int window)
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(UserVar);
     UNREFERENCED_PARAMETER(Counter);
     UNREFERENCED_PARAMETER(ProcessId);
@@ -159,7 +159,7 @@ BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN UL
 BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONG ProcessId, IN ULONG CurrentToken,
                                    IN int window)
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(UserVar);
     UNREFERENCED_PARAMETER(ProcessId);
     UNREFERENCED_PARAMETER(CurrentToken);
@@ -286,7 +286,7 @@ VOID DrvSecurity::InitTextIntegrity()
 
 BOOLEAN DrvSecurity::VerifyTextIntegrity()
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     return TRUE;
 #else
     if (!s_IntegrityInitialized)
@@ -351,7 +351,7 @@ VOID DrvSecurity::SetAuthStateInvariant(ULONG64 seed)
 
 BOOLEAN DrvSecurity::VerifyAuthStateInvariant()
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     return TRUE;
 #else
     BOOLEAN result = FALSE;
@@ -386,7 +386,7 @@ static volatile LONG64 s_LastHwbpFingerprint = 0;
 
 BOOLEAN DrvSecurity::AuditHardwareBreakpoints()
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     return TRUE;
 #else
     // 读取全部断点控制寄存器 DR7
@@ -465,7 +465,7 @@ VOID DrvSecurity::ResetChallengeState()
 
 BOOLEAN DrvSecurity::VerifyHeartbeatAlive()
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     return TRUE;
 #else
     LONGLONG last = InterlockedCompareExchange64(&s_LastHeartbeatTick, 0, 0);
@@ -530,7 +530,7 @@ static __forceinline ULONG64 GetRandomChallengeSeed()
 BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse,
                                                ULONG64 *pqwDriverChallengeOut, ULONG64 *pqwDriverResponseOut)
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(qwClientResponse);
     ULONG64 curKey = TransportManager::GetSessionCryptKey();
     ULONG64 newDriverChallenge = GetRandomChallengeSeed();

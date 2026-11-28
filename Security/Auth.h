@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "Common.h"
 #include "ShmAbi.h"
 
@@ -10,52 +10,37 @@ class Auth
 {
   public:
     static constexpr ULONG64 kAuthInvariantMagic = 0x6D70323032364155ULL; // 'mp2026AU'
-    static constexpr ULONG64 kHandleTagXor = 0x5A3C96A53C5AA53CULL;
     static constexpr ULONG64 kHeartbeatTimeout100ns = 60ULL * 10000000ULL;
 
     static VOID Initialize(VOID);
     static VOID Reset(VOID);
 
-    // 动态 Token 校验 (NO_AUTH=1 时直接放行)
+    // 动态 Token 校验 (ENABLE_AUTH=0 时直接放行)
     static ULONG CalcToken(IN ULONGLONG counter, IN ULONG pid);
     static BOOLEAN ValidateDynamicToken(IN ULONG token, IN ULONG pid);
 
-    // 句柄授权与吊销 (凭证写入 FileObject->FsContext2，绝不冲突 FsContext)
-    static BOOLEAN ActivatePrimarySession(IN PFILE_OBJECT fo, IN ULONG pid, IN const DRV_BOOT_CONFIG_EX *cfgEx);
-    static BOOLEAN AuthorizeAuxHandle(IN PFILE_OBJECT fo, IN ULONG pid);
-    static VOID RevokeHandle(IN PFILE_OBJECT fo);
-    static BOOLEAN VerifyIoctlAuthorized(IN PFILE_OBJECT fo);
+    // 共享内存会话授权激活与查询 (零 FileObject / 零 IOCTL)
+    static BOOLEAN ActivatePrimarySession(IN ULONG pid, IN ULONG64 cookie, IN const DRV_BOOT_CONFIG_EX *cfgEx);
+    static ULONG AuthorizedPid(VOID) { return (ULONG)s_AuthorizedPid; }
+    static ULONG64 AuthorizedCookie(VOID) { return s_AuthorizedCookie; }
 
-    // 共享内存通道双向密码学挑战应答心跳 (零新增 IOCTL)
+    // 共享内存通道双向密码学挑战应答心跳
     static NTSTATUS HandleShmHeartbeat(IN ULONG pid, IN const MK_SHM_AUTH_HEARTBEAT_REQ *req,
                                        OUT MK_U64 *outDrvChallenge, OUT MK_U64 *outDrvResponse,
                                        OUT MK_U32 *outFlags);
 
-    // FastIo / ExecuteLaneRequest 无锁热路径校验 (< 5ns)
-    static __forceinline BOOLEAN FastCheckAuthorized(IN PFILE_OBJECT fo)
+    // ExecuteLaneRequest 无锁热路径校验 (< 5ns)
+    static __forceinline BOOLEAN FastVerifySession(IN ULONG ownerPid, IN ULONG64 channelCookie)
     {
-#if NO_AUTH
-        UNREFERENCED_PARAMETER(fo);
-        return TRUE;
-#else
-        if (!fo || !g_pGlobalUserVar || !g_pGlobalUserVar->Func.PsGetCurrentProcessId)
-            return FALSE;
-        if ((s_AuthInvariantA ^ s_AuthInvariantB) != kAuthInvariantMagic)
-            return FALSE;
-        ULONG pid = (ULONG)(ULONG_PTR)g_pGlobalUserVar->Func.PsGetCurrentProcessId();
-        if (pid == 0 || pid != (ULONG)s_AuthorizedPid)
-            return FALSE;
-        ULONG_PTR expected = MakeHandleTag(fo, pid);
-        return ((ULONG_PTR)fo->FsContext2 == expected) ? TRUE : FALSE;
-#endif
-    }
-
-    static __forceinline BOOLEAN FastVerifySession(VOID)
-    {
-#if NO_AUTH
+#if !ENABLE_AUTH
+        UNREFERENCED_PARAMETER(ownerPid);
+        UNREFERENCED_PARAMETER(channelCookie);
         return TRUE;
 #else
         if ((s_AuthInvariantA ^ s_AuthInvariantB) != kAuthInvariantMagic)
+            return FALSE;
+        if (ownerPid == 0 || ownerPid != (ULONG)s_AuthorizedPid || channelCookie == 0 ||
+            channelCookie != s_AuthorizedCookie)
             return FALSE;
         if (_InterlockedCompareExchange(&s_HeartbeatOk, 1, 1) != 1)
             return FALSE;
@@ -82,15 +67,10 @@ class Auth
         }
     }
 
-    static __forceinline ULONG_PTR MakeHandleTag(IN PFILE_OBJECT fo, IN ULONG pid)
-    {
-        return (ULONG_PTR)(s_HandleSecret ^ (ULONG64)(ULONG_PTR)fo ^ (((ULONG64)pid) << 17) ^ kHandleTagXor);
-    }
-
-    static ULONG64 s_HandleSecret;
     static volatile ULONG64 s_AuthInvariantA;
     static volatile ULONG64 s_AuthInvariantB;
     static volatile LONG s_AuthorizedPid;
+    static ULONG64 s_AuthorizedCookie;
     static volatile LONG s_HeartbeatOk;
     static volatile LONG s_HandshakeInitialized;
     static volatile LONG64 s_LastHeartbeat100ns;
@@ -98,6 +78,5 @@ class Auth
     static ULONG64 s_CurrentDriverChallenge;
     static ULONG64 s_ChallengeSeq;
     static ULONG s_GoldenCodeHash;
-    static PFILE_OBJECT s_PrimaryFileObj;
     static CHAR s_CardKey[64];
 };

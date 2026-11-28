@@ -9,6 +9,7 @@
 // ============================================================
 
 #include "loader_common.h"
+#include "shm_client.h"
 #include "../vt/common/vt_config.h"
 #include "../vt/VtBootstrapDriver/common/payload_abi.h"
 #include "../vt/VtBootstrapDriver/common/mapctl_ioctl.h"
@@ -490,18 +491,8 @@ class VtLoader
             }
         }
 
-        // 兜底探测：若已执行 dropctl 删除了 MapPayloadCtl，探测 \\.\MsNetEndpoint 是否存在
-        HANDLE hMk = CreateFileW(MK_USER_DEVICE_NAME, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hMk != INVALID_HANDLE_VALUE)
-        {
-            CloseHandle(hMk);
-            if (outStatus)
-                outStatus->machenike_loaded = 1;
-            return true;
-        }
-        DWORD gle = GetLastError();
-        if (gle == ERROR_ACCESS_DENIED)
+        // 兜底探测：零 DeviceObject 模式下直接探测 Named Control Mailbox Section 是否处于就绪态
+        if (ShmClient::IsDriverReady())
         {
             if (outStatus)
                 outStatus->machenike_loaded = 1;

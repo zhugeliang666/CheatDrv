@@ -91,18 +91,7 @@ static bool ElevateAndRestart(int argc, wchar_t *argv[])
     return true;
 }
 
-static HANDLE OpenTargetDriverDevice(bool shmModeActive, const DRV_BOOT_CONFIG_EX *cfgEx)
-{
-    if (shmModeActive)
-        return ShmClient::OpenRawDevice();
-    return OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, 10, 100, cfgEx);
-}
-
-#include <winioctl.h>
-
-#ifndef IOCTL_MK_SEND_KEY
-#define IOCTL_MK_SEND_KEY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x910, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#ifndef MK_KEY_FLAG_CLICK
 #define MK_KEY_FLAG_MAKE  0x0000
 #define MK_KEY_FLAG_BREAK 0x0001
 #define MK_KEY_FLAG_E0    0x0002
@@ -133,29 +122,71 @@ typedef struct _MK_KEY_INPUT_REQ
 static_assert(sizeof(MK_KEY_INPUT_REQ) == 16, "MK_KEY_INPUT_REQ ABI mismatch");
 #endif
 
-#ifndef IOCTL_MK_SET_WINDOW_TOPMOST
-#define IOCTL_MK_SET_WINDOW_TOPMOST CTL_CODE(FILE_DEVICE_UNKNOWN, 0x911, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define MK_WND_FLAG_TOPMOST         0x0001
-#define MK_WND_FLAG_NOTOPMOST       0x0002
-#define MK_WND_FLAG_FOREGROUND      0x0004
-#define MK_WND_FLAG_NOACTIVATE      0x0008
+static constexpr ULONG MK_WND_FLAG_TOPMOST    = 0x0001;
+static constexpr ULONG MK_WND_FLAG_NOTOPMOST  = 0x0002;
+static constexpr ULONG MK_WND_FLAG_FOREGROUND = 0x0004;
+static constexpr ULONG MK_WND_FLAG_NOACTIVATE = 0x0008;
 
-#pragma pack(push, 8)
-typedef struct _MK_SET_WINDOW_TOPMOST_REQ
+static bool ApplyWindowTopmostR3(MK_LOADER_SHM_CTX *shmCtx, HWND targetHwnd, ULONG flags)
 {
-    ULONG64 hWnd;
-    ULONG   Flags;
-    ULONG   SyscallSetWindowPos;
-    ULONG   SyscallCallHwndLock;
-    ULONG   HwndLockRoutine;
-} MK_SET_WINDOW_TOPMOST_REQ, *PMK_SET_WINDOW_TOPMOST_REQ;
-#pragma pack(pop)
-static_assert(sizeof(MK_SET_WINDOW_TOPMOST_REQ) == 24, "MK_SET_WINDOW_TOPMOST_REQ ABI mismatch");
-#endif
+    if (!targetHwnd || !IsWindow(targetHwnd))
+        return false;
 
-#ifndef IOCTL_MK_SEND_MOUSE
-#define IOCTL_MK_SEND_MOUSE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x912, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    if (IsIconic(targetHwnd))
+        ShowWindow(targetHwnd, SW_RESTORE);
 
+    UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+    if ((flags & MK_WND_FLAG_NOACTIVATE) && !(flags & MK_WND_FLAG_FOREGROUND))
+        swpFlags |= SWP_NOACTIVATE;
+
+    HWND insertAfter = HWND_TOP;
+    if (flags & MK_WND_FLAG_TOPMOST)
+        insertAfter = HWND_TOPMOST;
+    else if (flags & MK_WND_FLAG_NOTOPMOST)
+        insertAfter = HWND_NOTOPMOST;
+
+    BOOL posOk = SetWindowPos(targetHwnd, insertAfter, 0, 0, 0, 0, swpFlags);
+
+    if (flags & MK_WND_FLAG_FOREGROUND)
+    {
+        HWND curFg = GetForegroundWindow();
+        DWORD curTid = GetCurrentThreadId();
+        DWORD fgTid = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
+        DWORD dstTid = GetWindowThreadProcessId(targetHwnd, nullptr);
+
+        if (fgTid != 0 && fgTid != curTid)
+            AttachThreadInput(curTid, fgTid, TRUE);
+        if (dstTid != 0 && dstTid != curTid && dstTid != fgTid)
+            AttachThreadInput(curTid, dstTid, TRUE);
+
+        BringWindowToTop(targetHwnd);
+        BOOL fgOk = SetForegroundWindow(targetHwnd);
+        if (!fgOk && shmCtx && shmCtx->Active)
+        {
+            // 非注入纯硬件扫描码 ALT (MakeCode 0x38) 解锁前台窗口锁后二次激活
+            MK_KEY_INPUT_REQ altReq{};
+            altReq.MakeCode = 0x38;
+            altReq.Flags = MK_KEY_FLAG_CLICK;
+            altReq.UnitId = 0xFFFF;
+            altReq.HoldMs = 10;
+            ShmClient::SendKey(shmCtx, &altReq, altReq.HoldMs, altReq.Flags);
+            BringWindowToTop(targetHwnd);
+            fgOk = SetForegroundWindow(targetHwnd);
+        }
+
+        if (dstTid != 0 && dstTid != curTid && dstTid != fgTid)
+            AttachThreadInput(curTid, dstTid, FALSE);
+        if (fgTid != 0 && fgTid != curTid)
+            AttachThreadInput(curTid, fgTid, FALSE);
+
+        posOk = posOk || fgOk;
+    }
+
+    return posOk != FALSE;
+}
+
+#ifndef MK_MOUSE_INPUT_REQ_DEFINED
+#define MK_MOUSE_INPUT_REQ_DEFINED
 #pragma pack(push, 8)
 typedef struct _MK_MOUSE_INPUT_REQ
 {
@@ -172,12 +203,19 @@ typedef struct _MK_MOUSE_INPUT_REQ
 static_assert(sizeof(MK_MOUSE_INPUT_REQ) == 24, "MK_MOUSE_INPUT_REQ ABI mismatch");
 #endif
 
-static bool VerifyShmHandshake(HANDLE existingHandle, bool verbose)
+static bool VerifyShmHandshake(const DRV_BOOT_CONFIG_EX *pBootConfigEx, bool verbose)
 {
     MK_LOADER_SHM_CTX ctx{};
-    if (!ShmClient::Open(&ctx, existingHandle, 0))
+    if (!ShmClient::Open(&ctx, pBootConfigEx, 0))
     {
-        LOG_ERR("[SHM] 4-Lane SHM Register/Bind failed (old driver or unsupported IOCTL; zero-fallback abort).");
+        LOG_ERR("[SHM] Zero-IOCTL 4-Lane SHM Mailbox handshake failed (verify i225v driver is loaded).");
+        return false;
+    }
+
+    if (!ShmClient::AuthHeartbeat(&ctx))
+    {
+        LOG_ERR("[SHM] MK_SHM_OP_AUTH_HEARTBEAT failed for selfPid=%lu.", GetCurrentProcessId());
+        ShmClient::Close(&ctx);
         return false;
     }
 
@@ -204,7 +242,7 @@ static bool VerifyShmHandshake(HANDLE existingHandle, bool verbose)
     {
         uint64_t ops = 0, items = 0, l1 = 0, l2 = 0, walks = 0;
         ShmClient::QueryStats(&ctx, &ops, &items, &l1, &l2, &walks);
-        LOG_OK("[SHM] 4-Lane FastIo handshake verified (PID=%lu, CR3=0x%llX, Base=0x%llX, MZ=0x%04X, Walk=%lluus, Ops=%llu, Walks=%llu).",
+        LOG_OK("[SHM] Zero-IOCTL 4-Lane handshake verified (PID=%lu, CR3=0x%llX, Base=0x%llX, MZ=0x%04X, Walk=%lluus, Ops=%llu, Walks=%llu).",
                selfPid, cr3, secBase, mz, walkUs, ops, walks);
     }
 
@@ -214,8 +252,9 @@ static bool VerifyShmHandshake(HANDLE existingHandle, bool verbose)
 
 static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
 {
+    (void)shmModeActive;
     printf("\n=======================================================\n");
-    printf(" [Test] MapleDrv 4-Lane SHM + FastIo + PT-Cache Diagnostics\n");
+    printf(" [Test] MapleDrv Zero-IOCTL 4-Lane SHM + PT-Cache Diagnostics\n");
     printf("=======================================================\n");
 
     DRV_BOOT_CONFIG_EX cfgEx = {};
@@ -225,30 +264,28 @@ static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
     memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
 
-    HANDLE hDev = OpenTargetDriverDevice(shmModeActive, &cfgEx);
-    if (hDev == INVALID_HANDLE_VALUE)
-    {
-        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, verify i225v MapleDrv driver is loaded).", GetLastError());
-        return false;
-    }
-
     MK_LOADER_SHM_CTX ctx{};
-    if (!ShmClient::Open(&ctx, hDev, 0))
+    if (!ShmClient::Open(&ctx, &cfgEx, 0))
     {
-        LOG_ERR("[SHM] ShmClient::Open failed (strict SHM required, zero fallback).");
-        CloseHandle(hDev);
+        LOG_ERR("[SHM] ShmClient::Open failed (verify i225v MapleDrv Control Mailbox is active).");
         return false;
     }
-    LOG_OK("[SHM] Registered 4-Lane SHM & bound 4 per-lane FastIo handles (Cookie=0x%llX, Total=%uB).",
-           ctx.Cookie, ctx.TotalBytes);
+    LOG_OK("[SHM] Connected via Zero-IOCTL Control Mailbox (Cookie=0x%llX, BootId=0x%llX, Total=%uB).",
+           ctx.Cookie, ctx.BootId, ctx.TotalBytes);
 
     const uint64_t pid = (targetPid != 0) ? targetPid : static_cast<uint64_t>(GetCurrentProcessId());
+    if (!ShmClient::AuthHeartbeat(&ctx))
+    {
+        LOG_ERR("[SHM] MK_SHM_OP_AUTH_HEARTBEAT failed for selfPid=%lu.", GetCurrentProcessId());
+        ShmClient::Close(&ctx);
+        return false;
+    }
+
     uint64_t cr3 = 0, secBase = 0;
     if (!ShmClient::QueryCr3(&ctx, pid, &cr3, &secBase) || cr3 == 0 || secBase == 0)
     {
         LOG_ERR("[SHM] QueryCr3 failed for PID=%llu.", pid);
         ShmClient::Close(&ctx);
-        CloseHandle(hDev);
         return false;
     }
     LOG_OK("[SHM] QueryCr3 PID=%llu -> CR3=0x%llX SectionBase=0x%llX", pid, cr3, secBase);
@@ -261,7 +298,6 @@ static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
     {
         LOG_ERR("[SHM] Bypass-cache PE DOS read failed.");
         ShmClient::Close(&ctx);
-        CloseHandle(hDev);
         return false;
     }
 
@@ -275,11 +311,10 @@ static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
         {
             LOG_ERR("[SHM] Cached NT signature read failed (iter=%d, sig=0x%08X).", iter, ntSig);
             ShmClient::Close(&ctx);
-            CloseHandle(hDev);
             return false;
         }
     }
-    LOG_OK("[SHM] PE Header verified (e_lfanew=0x%X, NT=0x%08X, BypassWalk=%lluus, CachedFastIo=%lluus).",
+    LOG_OK("[SHM] PE Header verified (e_lfanew=0x%X, NT=0x%08X, BypassWalk=%lluus, CachedSHM=%lluus).",
            dos.e_lfanew, ntSig, walkUs, cachedUs);
 
     // 2. READ_BATCH 散列批读验证
@@ -294,7 +329,6 @@ static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
     {
         LOG_ERR("[SHM] MK_SHM_OP_READ_BATCH failed.");
         ShmClient::Close(&ctx);
-        CloseHandle(hDev);
         return false;
     }
     LOG_OK("[SHM] MK_SHM_OP_READ_BATCH 2/2 passed.");
@@ -319,7 +353,6 @@ static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
             LOG_ERR("[SHM] WriteVirt + L1-invalidation verification failed (got=0x%llX, want=0x%llX).",
                     readBack, expectedNew);
             ShmClient::Close(&ctx);
-            CloseHandle(hDev);
             return false;
         }
 
@@ -335,20 +368,18 @@ static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
         {
             LOG_ERR("[SHM] MK_SHM_OP_READ_CHAIN_BATCH 3-hop trace failed (ok=%u, val=0x%llX).", cOk, cOut);
             ShmClient::Close(&ctx);
-            CloseHandle(hDev);
             return false;
         }
         LOG_OK("[SHM] Write-Invalidation (0x%llX) & 3-Hop READ_CHAIN_BATCH passed.", cOut);
 
         MK_MOUSE_INPUT_REQ mZero{};
-        if (!ShmClient::SendMouseNoWait(&ctx, &mZero))
+        if (!ShmClient::SendMouse(&ctx, &mZero, false))
         {
             LOG_ERR("[SHM] MK_SHM_OP_SEND_MOUSE_NOWAIT failed.");
             ShmClient::Close(&ctx);
-            CloseHandle(hDev);
             return false;
         }
-        LOG_OK("[SHM] MK_SHM_OP_SEND_MOUSE_NOWAIT FastIo passed.");
+        LOG_OK("[SHM] MK_SHM_OP_SEND_MOUSE_NOWAIT (Lane2 SHM) passed.");
     }
 
     uint64_t ops = 0, items = 0, l1 = 0, l2 = 0, walks = 0;
@@ -357,7 +388,6 @@ static bool RunShmDiagnosticsTest(bool shmModeActive, uint64_t targetPid)
            ops, items, l1, l2, walks);
 
     ShmClient::Close(&ctx);
-    CloseHandle(hDev);
     return true;
 }
 
@@ -456,8 +486,9 @@ static bool ParseKeyToken(const char *tok, USHORT *outScanCode, USHORT *outExtFl
 
 static bool RunKeyboardInputTest(bool interactive, bool shmModeActive)
 {
+    (void)shmModeActive;
     printf("\n=======================================================\n");
-    printf(" [Test] Driver-Level Keyboard Input Test (SHM FastIo + IOCTL)\n");
+    printf(" [Test] Driver-Level Keyboard Input Test (Zero-IOCTL Lane2 SHM)\n");
     printf("=======================================================\n");
 
     DRV_BOOT_CONFIG_EX cfgEx = {};
@@ -469,27 +500,13 @@ static bool RunKeyboardInputTest(bool interactive, bool shmModeActive)
     memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
 
-    HANDLE hDevice = OpenTargetDriverDevice(shmModeActive, &cfgEx);
-    if (hDevice == INVALID_HANDLE_VALUE)
-    {
-        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, please verify MapleDrv/Normal driver is loaded)",
-                GetLastError());
-        return false;
-    }
-    LOG_OK("Connected to driver device '%ls'.", MK_USER_DEVICE_NAME);
-
     MK_LOADER_SHM_CTX shmCtx{};
-    const bool shmOk = ShmClient::Open(&shmCtx, hDevice, 0);
-    if (!shmOk && shmModeActive)
+    if (!ShmClient::Open(&shmCtx, &cfgEx, 0))
     {
-        LOG_ERR("[SHM] 4-Lane SHM Register/Bind failed in MapleDrv (strict zero-fallback).");
-        CloseHandle(hDevice);
+        LOG_ERR("[SHM] ShmClient::Open failed (verify MapleDrv driver is loaded and Control Mailbox is ready).");
         return false;
     }
-    if (shmOk)
-    {
-        LOG_OK("[SHM] Lane2 FastIo input channel ready (Cookie=0x%llX).", shmCtx.Cookie);
-    }
+    LOG_OK("[SHM] Connected via Zero-IOCTL Control Mailbox (Lane2 SHM input ready, Cookie=0x%llX).", shmCtx.Cookie);
 
     while (true)
     {
@@ -565,45 +582,23 @@ static bool RunKeyboardInputTest(bool interactive, bool shmModeActive)
         printf(" [*] Sending in 2 seconds (switch focus to Notepad/target window)...\n");
         Sleep(2000);
 
-        BOOL ok = FALSE;
-        const bool useFastShmNoWait = shmOk && (req.HoldMs == 0) && ((req.Flags & MK_KEY_FLAG_CLICK) == 0);
-        if (useFastShmNoWait)
+        BOOL ok = ShmClient::SendKey(&shmCtx, &req, req.HoldMs, req.Flags) ? TRUE : FALSE;
+        if (ok)
         {
-            ok = ShmClient::SendKeyNoWait(&shmCtx, &req) ? TRUE : FALSE;
-            if (ok)
-            {
-                LOG_OK("SHM_SEND_KEY_NOWAIT (Lane2 FastIo) succeeded! (MakeCode=0x%02X Flags=0x%04X Mod=0x%02X)",
-                       req.MakeCode, req.Flags, req.ModifierMask);
-            }
-            else
-            {
-                LOG_ERR("SHM_SEND_KEY_NOWAIT (Lane2 FastIo) failed (GLE=%lu)", GetLastError());
-            }
+            LOG_OK("SHM_SEND_KEY (Lane2 SHM) succeeded! (MakeCode=0x%02X Flags=0x%04X Mod=0x%02X HoldMs=%lu)",
+                   req.MakeCode, req.Flags, req.ModifierMask, req.HoldMs);
         }
         else
         {
-            DWORD bytesReturned = 0;
-            ok = DeviceIoControl(hDevice, IOCTL_MK_SEND_KEY, &req, sizeof(req), nullptr, 0, &bytesReturned, nullptr);
-            if (ok)
-            {
-                LOG_OK("IOCTL_MK_SEND_KEY succeeded! (MakeCode=0x%02X Flags=0x%04X Mod=0x%02X HoldMs=%lu)",
-                       req.MakeCode, req.Flags, req.ModifierMask, req.HoldMs);
-            }
-            else
-            {
-                LOG_ERR("IOCTL_MK_SEND_KEY failed (GLE=%lu)", GetLastError());
-            }
+            LOG_ERR("SHM_SEND_KEY (Lane2 SHM) failed (GLE=%lu)", GetLastError());
         }
 
         if (!interactive)
             break;
     }
 
-    if (shmOk)
-    {
-        ShmClient::Close(&shmCtx);
-    }
-    CloseHandle(hDevice);
+    ShmClient::CloseInputDevice(&shmCtx);
+    ShmClient::Close(&shmCtx);
     return true;
 }
 
@@ -1029,13 +1024,10 @@ static HWND FindNotepadOrByTitle(const char *keyword)
 
 static bool RunWindowTopmostTest(bool shmModeActive)
 {
+    (void)shmModeActive;
     printf("\n=======================================================\n");
-    printf(" [Test] Notepad Topmost & Foreground Activation (IOCTL)\n");
+    printf(" [Test] Notepad Topmost & Foreground Activation (R3 + Lane2 ALT SHM)\n");
     printf("=======================================================\n");
-
-    // 确保当前控制台线程已初始化 Win32Thread（并加载 win32u/user32），满足驱动侧 PsGetCurrentThreadWin32Thread() 校验
-    IsGUIThread(TRUE);
-    LoadLibraryW(L"win32u.dll");
 
     DRV_BOOT_CONFIG_EX cfgEx = {};
     cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
@@ -1046,13 +1038,12 @@ static bool RunWindowTopmostTest(bool shmModeActive)
     memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
 
-    HANDLE hDevice = OpenTargetDriverDevice(shmModeActive, &cfgEx);
-    if (hDevice == INVALID_HANDLE_VALUE)
-    {
-        LOG_ERR("OpenTargetDriverDevice failed (GLE=%lu, verify driver is loaded)", GetLastError());
-        return false;
-    }
-    LOG_OK("Connected to driver device '%ls'.", MK_USER_DEVICE_NAME);
+    MK_LOADER_SHM_CTX shmCtx{};
+    const bool shmOk = ShmClient::Open(&shmCtx, &cfgEx, 0);
+    if (shmOk)
+        LOG_OK("Connected to Zero-IOCTL SHM input fallback (Cookie=0x%llX).", shmCtx.Cookie);
+    else
+        LOG_WARN("Driver SHM unavailable; testing pure R3 SetWindowPos + AttachThreadInput.");
 
     while (true)
     {
@@ -1100,21 +1091,17 @@ static bool RunWindowTopmostTest(bool shmModeActive)
         if (action < 1 || action > 4)
             action = 1;
 
-        MK_SET_WINDOW_TOPMOST_REQ req = {};
-        req.hWnd = static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(targetHwnd));
-
+        ULONG flags = 0;
         if (action == 1)
-            req.Flags = MK_WND_FLAG_TOPMOST | MK_WND_FLAG_FOREGROUND;
+            flags = MK_WND_FLAG_TOPMOST | MK_WND_FLAG_FOREGROUND;
         else if (action == 2)
-            req.Flags = MK_WND_FLAG_TOPMOST | MK_WND_FLAG_NOACTIVATE;
+            flags = MK_WND_FLAG_TOPMOST | MK_WND_FLAG_NOACTIVATE;
         else if (action == 3)
-            req.Flags = MK_WND_FLAG_NOTOPMOST;
+            flags = MK_WND_FLAG_NOTOPMOST;
         else
-            req.Flags = MK_WND_FLAG_FOREGROUND;
+            flags = MK_WND_FLAG_FOREGROUND;
 
-        DWORD bytesReturned = 0;
-        BOOL ok = DeviceIoControl(hDevice, IOCTL_MK_SET_WINDOW_TOPMOST, &req, sizeof(req),
-                                  nullptr, 0, &bytesReturned, nullptr);
+        bool ok = ApplyWindowTopmostR3(&shmCtx, targetHwnd, flags);
         Sleep(50);
 
         bool isNowTopmost = (GetWindowLongPtrW(targetHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1122,16 +1109,20 @@ static bool RunWindowTopmostTest(bool shmModeActive)
 
         if (ok)
         {
-            LOG_OK("IOCTL_MK_SET_WINDOW_TOPMOST succeeded! Verified Topmost=%s, Foreground=%s",
+            LOG_OK("R3 + SHM Window activation succeeded! Verified Topmost=%s, Foreground=%s",
                    isNowTopmost ? "YES" : "NO", isNowFg ? "YES" : "NO");
         }
         else
         {
-            LOG_ERR("IOCTL_MK_SET_WINDOW_TOPMOST failed (GLE=%lu)", GetLastError());
+            LOG_ERR("R3 + SHM Window activation failed (GLE=%lu)", GetLastError());
         }
     }
 
-    CloseHandle(hDevice);
+    if (shmOk)
+    {
+        ShmClient::CloseInputDevice(&shmCtx);
+        ShmClient::Close(&shmCtx);
+    }
     return true;
 }
 
@@ -1538,11 +1529,11 @@ int wmain(int argc, wchar_t *argv[])
         printf(" [?] Select Driver Pipeline Mode:\n");
         printf("     1. SCM Spoof Mode [Recommended] (Intel I225-V Miniport, No Device/Symlink)\n");
         printf("     2. VT Hypervisor Hidden Mode (Intel VT-x / AMD-SVM + Memory Hidden)\n");
-        printf("     3. MapleDrv Driver (4-Lane SHM + FastIo SCM Load + Handshake Verify)\n");
+        printf("     3. MapleDrv Driver (Zero-IOCTL 4-Lane SHM Load + Handshake Verify)\n");
         printf("     4. Unload Driver & Cleanup Services (Stop and remove i225v / Machenike services)\n");
-        printf("     5. SHM FastIo Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
-        printf("     6. Keyboard Input Test (Lane2 FastIo NoWait + IOCTL_MK_SEND_KEY)\n");
-        printf("     7. Notepad Topmost & Foreground Test (IOCTL_MK_SET_WINDOW_TOPMOST)\n");
+        printf("     5. SHM Zero-IOCTL Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
+        printf("     6. Keyboard Input Test (Lane2 SHM Hold/Click/Make/Break)\n");
+        printf("     7. Notepad Topmost & Foreground Test (R3 + Lane2 ALT SHM)\n");
         printf(" Enter option [1-7] (Press Enter for default: 1. SCM Spoof Mode): ");
         fflush(stdout);
 
@@ -1606,15 +1597,15 @@ int wmain(int argc, wchar_t *argv[])
     {
         printf("\n=======================================================\n");
         if (shmMode)
-            printf(" [?] Select Operation [MapleDrv 4-Lane SHM + FastIo]:\n");
+            printf(" [?] Select Operation [MapleDrv Zero-IOCTL 4-Lane SHM]:\n");
         else
             printf(" [?] Select Operation:\n");
         printf("     1. Install & Start Driver [Default] (%s)\n",
-               shmMode ? "MapleDrv i225v + 4-Lane SHM Handshake" : "Intel I225-V Miniport Mode");
+               shmMode ? "MapleDrv i225v + Zero-IOCTL 4-Lane SHM Handshake" : "Intel I225-V Miniport Mode");
         printf("     2. Unload Driver & Cleanup (Stop and remove i225v service)\n");
-        printf("     3. SHM FastIo Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
-        printf("     4. Keyboard Input Test (Lane2 FastIo NoWait + IOCTL_MK_SEND_KEY)\n");
-        printf("     5. Notepad Topmost & Foreground Test (IOCTL_MK_SET_WINDOW_TOPMOST)\n");
+        printf("     3. SHM Zero-IOCTL Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
+        printf("     4. Keyboard Input Test (Lane2 SHM Hold/Click/Make/Break)\n");
+        printf("     5. Notepad Topmost & Foreground Test (R3 + Lane2 ALT SHM)\n");
         printf(" Enter option [1-5] (Press Enter for default: 1. Install & Start): ");
         fflush(stdout);
 
@@ -2030,11 +2021,11 @@ int wmain(int argc, wchar_t *argv[])
 
         if (shmMode)
         {
-            LOG_INFO("Pipeline Mode: [MapleDrv SCM] (Intel I225-V Miniport + 4-Lane SHM FastIo, Zero Fallback)");
+            LOG_INFO("Pipeline Mode: [MapleDrv SCM] (Intel I225-V Miniport + Zero-IOCTL 4-Lane SHM, Zero Fallback)");
             ok = LoadDrvWskViaSCM(drvPath, SPOOF_I225_SERVICE_NAME, forceReload, nullptr, nullptr);
             if (ok)
             {
-                ok = VerifyShmHandshake(INVALID_HANDLE_VALUE, true);
+                ok = VerifyShmHandshake(&bootConfigEx, true);
                 if (!ok)
                 {
                     LOG_ERR("[MapleDrv] Strict 4-Lane SHM handshake failed; rolling back i225v service...");

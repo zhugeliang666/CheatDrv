@@ -132,18 +132,10 @@ typedef struct _DRV_USER_PAYLOAD_ANCHOR
 #pragma pack(pop)
 
 // ============================================================
-// 正常加载模式下的 IOCTL 通信控制码与设备名称定义
-// 供 Loader / R3 应用程序通过 DeviceIoControl 动态下发参数并启动不同传输模式
+// 纯 SHM + 命名控制信箱通信契约 (Zero-Device / Zero-IOCTL)
 // ============================================================
-#include <winioctl.h>
-#define IOCTL_MK_START_TRANSPORT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_MK_STOP_TRANSPORT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_MK_GET_STATUS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x902, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_MK_DISCOVER_CLIENT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x903, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
-#define MK_USER_DEVICE_NAME L"\\\\?\\GLOBALROOT\\Device\\MsNetEndpoint"
-
-// ============================================================
+// 计算当前时间窗动态令牌并写入宿主锚点供内核 Decrypt 检查
 // Loader 驱动加载模式开关配置
 // ============================================================
 // 1. MODE_MANUAL_MAP_CAVE: 当前模式（利用宿主驱动 Code Cave + PTE Remap 挂接）
@@ -383,10 +375,11 @@ static inline uint32_t CalcToken(uint64_t counter, uint32_t pid)
     memcpy(msg + 8, &pid, 4);
     memcpy(msg + 12, &g_Salt4, 4);
     uint64_t h = SipHash24(g_SipHashKey, msg, sizeof(msg));
-    return (uint32_t)(h ^ (h >> 32));
+    return (uint32_t)(h & 0xFFFFFFFFULL);
 }
 
-__declspec(align(16)) static DRV_USER_PAYLOAD_ANCHOR g_UserAnchor = {};
+__declspec(align(16)) static volatile DRV_USER_PAYLOAD_ANCHOR g_UserAnchor = {};
+static volatile const void *volatile g_KeepUserAnchor = &g_UserAnchor;
 
 static inline void Rc4Crypt(uint8_t *data, uint32_t len, const uint8_t *key, uint32_t keyLen)
 {
@@ -427,33 +420,36 @@ static inline uint32_t CalcAdler32(const uint8_t *data, size_t len)
 
 static inline void SetupUserPayloadAnchor(uint32_t token, const DRV_BOOT_CONFIG_EX &cfgEx)
 {
-    g_UserAnchor.Tag0 = SipHash24(g_SipHashKey, (const uint8_t *)&token, sizeof(token));
-    g_UserAnchor.Tag1 = ~g_UserAnchor.Tag0 ^ 0xA5A5A5A55A5A5A5AULL;
-    g_UserAnchor.Nonce = (uint32_t)__rdtsc();
-    g_UserAnchor.CipherLen = sizeof(DRV_BOOT_CONFIG_EX);
-    g_UserAnchor.Checksum = CalcAdler32((const uint8_t *)&cfgEx, sizeof(DRV_BOOT_CONFIG_EX));
-    g_UserAnchor.Reserved = 0;
+    DRV_USER_PAYLOAD_ANCHOR local{};
+    local.Tag0 = SipHash24(g_SipHashKey, (const uint8_t *)&token, sizeof(token));
+    local.Tag1 = ~local.Tag0 ^ 0xA5A5A5A55A5A5A5AULL;
+    local.Nonce = (uint32_t)__rdtsc();
+    local.CipherLen = sizeof(DRV_BOOT_CONFIG_EX);
+    local.Checksum = CalcAdler32((const uint8_t *)&cfgEx, sizeof(DRV_BOOT_CONFIG_EX));
+    local.Reserved = 0;
 
     uint8_t key[24];
     memcpy(&key[0], g_SipHashKey, 16);
     memcpy(&key[16], &token, 4);
-    memcpy(&key[20], &g_UserAnchor.Nonce, 4);
+    memcpy(&key[20], &local.Nonce, 4);
 
-    memcpy(g_UserAnchor.CipherData, &cfgEx, sizeof(DRV_BOOT_CONFIG_EX));
-    Rc4Crypt(g_UserAnchor.CipherData, sizeof(DRV_BOOT_CONFIG_EX), key, sizeof(key));
+    memcpy(local.CipherData, &cfgEx, sizeof(DRV_BOOT_CONFIG_EX));
+    Rc4Crypt(local.CipherData, sizeof(DRV_BOOT_CONFIG_EX), key, sizeof(key));
+
+    // 通过 volatile 写防止 MSVC Release /O2 /GL 死存储消除优化
+    volatile uint8_t *dst = reinterpret_cast<volatile uint8_t *>(&g_UserAnchor);
+    const uint8_t *src = reinterpret_cast<const uint8_t *>(&local);
+    for (size_t i = 0; i < sizeof(DRV_USER_PAYLOAD_ANCHOR); ++i)
+        dst[i] = src[i];
+    (void)g_KeepUserAnchor;
+    MemoryBarrier();
 }
 
-// ---- 统一打开驱动设备（单次打开：内核 ValidateToken 已自带 ±1 时间窗容差，禁止循环重试多次打开驱动）----
-static inline HANDLE OpenDriverDeviceCompatible(const wchar_t *baseDeviceName = MK_USER_DEVICE_NAME,
-                                                DWORD dwDesiredAccess = GENERIC_READ | GENERIC_WRITE,
-                                                DWORD dwShareMode = FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                                int maxRetries = 1, int retryDelayMs = 0,
-                                                const DRV_BOOT_CONFIG_EX *pBootConfigEx = nullptr)
+// ---- 计算动态鉴权 Token 并按需写入用户态加密锚点 (纯共享内存引导，零 DeviceIoControl) ----
+static inline uint32_t CalcCurrentDynamicToken(uint32_t pid = 0, const DRV_BOOT_CONFIG_EX *pBootConfigEx = nullptr)
 {
-    (void)maxRetries;
-    (void)retryDelayMs;
-
-    uint32_t pid = GetCurrentProcessId();
+    if (pid == 0)
+        pid = GetCurrentProcessId();
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     uint64_t ft64 = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
@@ -467,18 +463,17 @@ static inline HANDLE OpenDriverDeviceCompatible(const wchar_t *baseDeviceName = 
     {
         SetupUserPayloadAnchor(token, *pBootConfigEx);
     }
-    wchar_t devPath[128] = {};
-    swprintf_s(devPath, L"%ls\\%08X", baseDeviceName, token);
-
-    HANDLE hDevice =
-        CreateFileW(devPath, dwDesiredAccess, dwShareMode, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hDevice != INVALID_HANDLE_VALUE)
+    else
     {
-        LOG_OK("OpenDriverDeviceCompatible: Successfully opened driver with Token 0x%08X (%ls)", token, devPath);
-        return hDevice;
+        DRV_BOOT_CONFIG_EX defCfg{};
+        defCfg.Base.Magic = DRV_BOOT_MAGIC;
+        const uint64_t k1 = 0x8899AABBCCDDEEFFULL;
+        const uint64_t k2 = ~k1;
+        memcpy(&defCfg.Base.SessionToken[0], &k1, 8);
+        memcpy(&defCfg.Base.SessionToken[8], &k2, 8);
+        SetupUserPayloadAnchor(token, defCfg);
     }
-
-    return INVALID_HANDLE_VALUE;
+    return token;
 }
 
 // ============================================================

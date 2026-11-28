@@ -8,6 +8,7 @@
 #include "ApiMonitor.h"
 #include "EtwMonitor.h"
 #include "RpcDispatcher.h"
+#include "Shm.h"
 #include "StealthReloc.h"
 #include "VtEngine.h"
 #include "Struct.h"
@@ -421,7 +422,7 @@ NTSTATUS DriverCore::ApplyBootConfigAndStart(MACHENIKE_KERNEL_INTERFACE *UserVar
 {
     if (!pCfgEx)
         return STATUS_INVALID_PARAMETER;
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(callerPid);
 #endif
     if (pCfgEx->BrandVersion[0] != '\0')
@@ -521,7 +522,7 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     ULONG CurrentToken = 0;
     ULONG CurrentProcessId =
         UserVar->Func.PsGetCurrentProcessId ? HandleToULong(UserVar->Func.PsGetCurrentProcessId()) : 0;
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(pDevObj);
     UNREFERENCED_PARAMETER(pIrpStack);
     UNREFERENCED_PARAMETER(CurrentToken);
@@ -661,7 +662,7 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
     if (NT_SUCCESS(status))
     {
         StartBackgroundEngines(g_pPersistentModuleListAnchor, UserVar);
-#if !(NO_AUTH || ENABLE_NO_AUTH)
+#if ENABLE_AUTH
         // 握手激活完成：正式认证模式下在返回 STATUS_SUCCESS 之前删除符号链接与设备对象，消除内核常驻暴露面
         if (g_SymbolicLinkCreated)
         {
@@ -1651,7 +1652,7 @@ static NTSTATUS WskIoDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
         PDRV_BOOT_CONFIG pCfg = (PDRV_BOOT_CONFIG)inBuf;
-#if !(NO_AUTH || ENABLE_NO_AUTH)
+#if ENABLE_AUTH
         if (pCfg->Magic != DRV_BOOT_CONFIG_MAGIC)
         {
             DBG("[-] IOCTL_MK_START_TRANSPORT: Invalid Magic 0x%08X (expected 0x%08X)", pCfg->Magic,
@@ -1930,6 +1931,7 @@ VOID DriverCore::DriverUnload(IN PDRIVER_OBJECT pDriverObj)
     }
     InterlockedExchangePointer((PVOID volatile *)&g_AceMonitorCtx.pModuleListAnchor, NULL);
     WfpBypass::Cleanup(UserVar);
+    Shm::Shutdown();
     TransportManager::StopServer(UserVar);
     MkRpc_Cleanup(UserVar);
 #if ENABLE_VT_FRAMEWORK
@@ -2132,6 +2134,17 @@ NTSTATUS MachenikeUserVarInit(IN PKLDR_DATA_TABLE_ENTRY DriverSection, OUT MACHE
         str_ZwQueryValueKey,
         str_ZwSetValueKey,
         str_KeSetPriorityThread,
+        /* Zero-IAT 无 IOCTL 控制信箱与安全描述符扩展 */
+        str_ZwCreateSection,
+        str_ZwCreateEvent,
+        str_ZwOpenEvent,
+        str_MmMapViewInSystemSpace,
+        str_MmUnmapViewInSystemSpace,
+        str_RtlCreateSecurityDescriptor,
+        str_RtlSetDaclSecurityDescriptor,
+        str_RtlCreateAcl,
+        str_RtlAddAccessAllowedAce,
+        str_SeExports,
     };
     MACHENIKE_PFN pfnTable = {};
     MACHENIKE_KERNEL_INTERFACE *UserVar = NULL;
@@ -2438,13 +2451,21 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
                 return status;
             }
             TransportManager::Init(UserVar);
+            status = Shm::Initialize(pDriverObj, UserVar);
+            if (!NT_SUCCESS(status))
+            {
+                DBG("[-] Normal Driver Load: Shm::Initialize failed with status 0x%08X", status);
+                ExceptionReporter::Report("DriverEntry_SCM", status, "Shm::Initialize failed");
+                DriverCore::DriverUnload(pDriverObj);
+                return status;
+            }
 
 
             NTSTATUS srvStatus = STATUS_UNSUCCESSFUL;
             MK_SERVER_START_PARAMS srvParams = {};
             PDRV_BOOT_CONFIG pBootConfig = (PDRV_BOOT_CONFIG)pRegistryPath;
             PDRV_BOOT_CONFIG_EX pBootConfigEx = NULL;
-#if !(NO_AUTH || ENABLE_NO_AUTH)
+#if ENABLE_AUTH
             if (pBootConfig && pBootConfig->Magic == DRV_BOOT_CONFIG_MAGIC)
 #else
             if (pBootConfig)
@@ -2546,7 +2567,7 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
                 {
                     DBG("[-] ManualMap: BootConfig pointer is NULL");
                 }
-#if !(NO_AUTH || ENABLE_NO_AUTH)
+#if ENABLE_AUTH
                 else if (pBootConfig->Magic != DRV_BOOT_CONFIG_MAGIC)
                 {
                     DBG("[-] ManualMap: BootConfig Magic invalid: 0x%08X (expected 0x%08X)", pBootConfig->Magic,
@@ -2556,7 +2577,7 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
             }
             if (pBootConfig)
             {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
                 // 免认证调试模式：强制会话密钥固定为 0x8899AABBCCDDEEFFULL，阻断 Loader 传入的动态 AuthToken
                 // 覆盖密钥，与测试客户端 100% 对齐
                 ULONG64 dynamicKey = 0x8899AABBCCDDEEFFULL;
@@ -2599,7 +2620,7 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
             /* 若没传入模式或模式无效，则返回失败并卸载驱动 */
             if (srvParams.Mode == 0)
             {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
                 DBG("[*] ManualMap: NoAuth enabled and no transport mode provided, falling back to WSK_TCP Port %u",
                     MK_WSK_DEFAULT_PORT);
                 srvParams.Mode = MK_SERVER_MODE_WSK_TCP;
@@ -2761,6 +2782,14 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
                 return status;
             }
             TransportManager::Init(UserVar);
+            status = Shm::Initialize(pDriverObj, UserVar);
+            if (!NT_SUCCESS(status))
+            {
+                DBG("[-] Normal Driver Load: Shm::Initialize failed with status 0x%08X", status);
+                ExceptionReporter::Report("DriverEntry_SCM", status, "Shm::Initialize failed");
+                DriverCore::DriverUnload(pDriverObj);
+                return status;
+            }
 
 
             DBG("[+] Normal Driver Load: Driver ready and waiting for initial R3 activation (device: %wZ)",

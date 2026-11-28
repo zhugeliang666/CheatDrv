@@ -68,7 +68,7 @@
       <ControlFlowGuard>false</ControlFlowGuard>
       <LanguageStandard>Default</LanguageStandard>
       <ExceptionHandling>false</ExceptionHandling>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);NO_AUTH=1</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>%(AdditionalOptions) /Gs9999999 /utf-8</AdditionalOptions>
     </ClCompile>
     <Link>
@@ -100,7 +100,7 @@
       <ControlFlowGuard>false</ControlFlowGuard>
       <LanguageStandard>Default</LanguageStandard>
       <TreatWarningAsError>false</TreatWarningAsError>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);NO_AUTH=0</PreprocessorDefinitions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>%(AdditionalOptions) /Gs9999999 /utf-8</AdditionalOptions>
     </ClCompile>
   </ItemDefinitionGroup>

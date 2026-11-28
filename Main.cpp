@@ -1,4 +1,4 @@
-#include "Common.h"
+﻿#include "Common.h"
 #include "DrvSecurity.h"
 #include "KeyboardInput.h"
 #include "LeechCoreEngine.h"
@@ -15,27 +15,11 @@ PMACHENIKE_KERNEL_INTERFACE g_pGlobalUserVar = NULL;
 PKLDR_DATA_TABLE_ENTRY g_pPersistentModuleListAnchor = NULL;
 
 static PDRIVER_OBJECT g_pDriverObj = NULL;
-static PDEVICE_OBJECT g_pDeviceObject = NULL;
 static PVOID g_pDriverActualPoolBase = NULL;
-static UNICODE_STRING g_DeviceName = {};
-static UNICODE_STRING g_SymbolicLinkName = {};
-static BOOLEAN g_SymbolicLinkCreated = FALSE;
 static LONG s_ManualMapMode = 0;
 
 static DRV_BOOT_CONFIG_EX g_BootConfigEx = {};
 static BOOLEAN g_bHasBootConfig = FALSE;
-
-#ifdef IoCompleteRequest
-#undef IoCompleteRequest
-#endif
-#define IoCompleteRequest(irp, prio)                                                                                   \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if (g_pGlobalUserVar && g_pGlobalUserVar->Func.IofCompleteRequest)                                             \
-        {                                                                                                              \
-            g_pGlobalUserVar->Func.IofCompleteRequest(irp, prio);                                                      \
-        }                                                                                                              \
-    } while (0)
 
 static BOOLEAN ContainsSubstrCaseless(PCWSTR pszStr, ULONG cchStr, PCWSTR pszSub)
 {
@@ -67,51 +51,6 @@ static BOOLEAN ContainsSubstrCaseless(PCWSTR pszStr, ULONG cchStr, PCWSTR pszSub
             return TRUE;
     }
     return FALSE;
-}
-
-static BOOLEAN CharToNibble(WCHAR ch, UCHAR *out)
-{
-    if (ch >= L'0' && ch <= L'9')
-    {
-        *out = (UCHAR)(ch - L'0');
-        return TRUE;
-    }
-    if (ch >= L'A' && ch <= L'F')
-    {
-        *out = (UCHAR)(ch - L'A' + 10);
-        return TRUE;
-    }
-    if (ch >= L'a' && ch <= L'f')
-    {
-        *out = (UCHAR)(ch - L'a' + 10);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static NTSTATUS ParseTokenFromFileName(IN PUNICODE_STRING FileName, OUT ULONG *outToken)
-{
-    if (!FileName || FileName->Length < (9 * sizeof(WCHAR)) || !FileName->Buffer || FileName->Buffer[0] != L'\\')
-        return STATUS_INVALID_PARAMETER;
-
-    if (FileName->Length > (9 * sizeof(WCHAR)))
-    {
-        WCHAR sep = FileName->Buffer[9];
-        if (sep != L'_' && sep != L'\\')
-            return STATUS_INVALID_PARAMETER;
-    }
-
-    ULONG v = 0;
-    for (int i = 0; i < 8; i++)
-    {
-        UCHAR nib = 0;
-        if (!CharToNibble(FileName->Buffer[1 + i], &nib))
-            return STATUS_INVALID_PARAMETER;
-        v = (v << 4) | nib;
-    }
-    if (outToken)
-        *outToken = v;
-    return STATUS_SUCCESS;
 }
 
 static NTSTATUS InitUserVar(IN PKLDR_DATA_TABLE_ENTRY DriverSection, OUT MACHENIKE_KERNEL_INTERFACE **pUserVar)
@@ -237,7 +176,20 @@ static NTSTATUS InitUserVar(IN PKLDR_DATA_TABLE_ENTRY DriverSection, OUT MACHENI
         str_ZwQueryValueKey,
         str_ZwSetValueKey,
         str_KeSetPriorityThread,
+        str_ZwCreateSection,
+        str_ZwCreateEvent,
+        str_ZwOpenEvent,
+        str_MmMapViewInSystemSpace,
+        str_MmUnmapViewInSystemSpace,
+        str_RtlCreateSecurityDescriptor,
+        str_RtlSetDaclSecurityDescriptor,
+        str_RtlCreateAcl,
+        str_RtlAddAccessAllowedAce,
+        str_SeExports,
     };
+    static_assert(sizeof(FunctionArray) / sizeof(FunctionArray[0]) * sizeof(ULONG_PTR) ==
+                      FIELD_OFFSET(MACHENIKE_PFN, WskRegister),
+                  "FunctionArray / MACHENIKE_PFN alignment mismatch");
 
     MACHENIKE_PFN pfnTable = {};
     for (PLIST_ENTRY pListEntry = DriverSection->InLoadOrderLinks.Flink; pListEntry != &DriverSection->InLoadOrderLinks;
@@ -331,288 +283,6 @@ static NTSTATUS InitUserVar(IN PKLDR_DATA_TABLE_ENTRY DriverSection, OUT MACHENI
     return STATUS_NOT_FOUND;
 }
 
-static NTSTATUS DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
-{
-    UNREFERENCED_PARAMETER(pDevObj);
-    PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
-    NTSTATUS status = STATUS_SUCCESS;
-
-#if NO_AUTH == 0
-    ULONG currentPid = (g_pGlobalUserVar && g_pGlobalUserVar->Func.PsGetCurrentProcessId)
-                           ? (ULONG)(ULONG_PTR)g_pGlobalUserVar->Func.PsGetCurrentProcessId()
-                           : 0;
-    status = STATUS_ACCESS_DENIED;
-    if (pIrpStack && pIrpStack->FileObject && pIrpStack->FileObject->FileName.Length > 0 && currentPid != 0)
-    {
-        ULONG currentToken = 0;
-        if (NT_SUCCESS(ParseTokenFromFileName(&pIrpStack->FileObject->FileName, &currentToken)) &&
-            Auth::ValidateDynamicToken(currentToken, currentPid))
-        {
-            DRV_BOOT_CONFIG_EX cfgEx = {};
-            PVOID pMatchedAnchor = NULL;
-            if (NT_SUCCESS(DrvSecurity::ScanAndDecryptUserPayload(currentToken, &cfgEx, &pMatchedAnchor)))
-            {
-                if (Auth::ActivatePrimarySession(pIrpStack->FileObject, currentPid, &cfgEx))
-                {
-                    if (g_pGlobalUserVar && g_pGlobalUserVar->Func.memcpy)
-                        g_pGlobalUserVar->Func.memcpy(&g_BootConfigEx, &cfgEx, sizeof(g_BootConfigEx));
-                    else
-                        memcpy(&g_BootConfigEx, &cfgEx, sizeof(g_BootConfigEx));
-                    g_bHasBootConfig = TRUE;
-                    status = STATUS_SUCCESS;
-                }
-                if (pMatchedAnchor)
-                {
-                    __try
-                    {
-                        RtlSecureZeroMemory(pMatchedAnchor, sizeof(DRV_USER_PAYLOAD_ANCHOR));
-                    }
-                    __except (EXCEPTION_EXECUTE_HANDLER)
-                    {
-                    }
-                }
-                RtlSecureZeroMemory(&cfgEx, sizeof(cfgEx));
-            }
-            else if (Auth::AuthorizeAuxHandle(pIrpStack->FileObject, currentPid))
-            {
-                status = STATUS_SUCCESS;
-            }
-        }
-    }
-#else
-    if (pIrpStack && pIrpStack->FileObject && pIrpStack->FileObject->FileName.Length > 0)
-    {
-        ULONG currentToken = 0;
-        if (NT_SUCCESS(ParseTokenFromFileName(&pIrpStack->FileObject->FileName, &currentToken)))
-        {
-            DRV_BOOT_CONFIG_EX cfgEx = {};
-            PVOID pMatchedAnchor = NULL;
-            if (NT_SUCCESS(DrvSecurity::ScanAndDecryptUserPayload(currentToken, &cfgEx, &pMatchedAnchor)))
-            {
-                if (g_pGlobalUserVar && g_pGlobalUserVar->Func.memcpy)
-                    g_pGlobalUserVar->Func.memcpy(&g_BootConfigEx, &cfgEx, sizeof(g_BootConfigEx));
-                else
-                    memcpy(&g_BootConfigEx, &cfgEx, sizeof(g_BootConfigEx));
-                g_bHasBootConfig = TRUE;
-                DBG("[+] DispatchCreate: Decrypted BootConfig from loader memory (Mode=%u Port=%u Flags=0x%08X)",
-                    g_BootConfigEx.Base.TransportMode, g_BootConfigEx.Base.Port, g_BootConfigEx.Base.Flags);
-            }
-        }
-    }
-#endif
-
-    pIrp->IoStatus.Status = status;
-    pIrp->IoStatus.Information = 0;
-    IoCompleteRequest(pIrp, IO_NO_INCREMENT);
-    return status;
-}
-
-VOID DriverMain::ResolveTargetProcessInfo(ULONG64 pid, ULONG64 *outCr3, ULONG64 *outBase)
-{
-    if (outCr3)
-        *outCr3 = 0;
-    if (outBase)
-        *outBase = 0;
-    if (!pid || !g_pGlobalUserVar)
-        return;
-
-    ULONG64 cr3 = 0;
-#if ENABLE_VT_FRAMEWORK
-    if (VtEngine::IsActive())
-    {
-        cr3 = VtEngine::QueryProcessCr3(pid);
-    }
-#endif
-
-    PEPROCESS pEproc = NULL;
-    if (g_pGlobalUserVar->Func.PsLookupProcessByProcessId &&
-        NT_SUCCESS(g_pGlobalUserVar->Func.PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &pEproc)) && pEproc)
-    {
-        __try
-        {
-            if (!cr3)
-            {
-                cr3 = *(PULONG64)((PUCHAR)pEproc + 0x28);
-            }
-            if (outBase && g_pGlobalUserVar->Func.PsGetProcessSectionBaseAddress)
-            {
-                *outBase = (ULONG64)(ULONG_PTR)g_pGlobalUserVar->Func.PsGetProcessSectionBaseAddress(pEproc);
-            }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-        }
-        if (g_pGlobalUserVar->Func.ObfDereferenceObject)
-        {
-            g_pGlobalUserVar->Func.ObfDereferenceObject(pEproc);
-        }
-    }
-
-    if (outCr3)
-        *outCr3 = cr3;
-}
-
-BOOLEAN MachenikeReadMsrSafe(ULONG MsrIndex, PULONG64 pValue)
-{
-    if (!pValue)
-        return FALSE;
-    __try
-    {
-        *pValue = __readmsr(MsrIndex);
-        return TRUE;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        *pValue = 0;
-        return FALSE;
-    }
-}
-
-BOOLEAN MachenikeGetCpuid(ULONG FunctionId, PULONG pEax, PULONG pEbx, PULONG pEcx, PULONG pEdx)
-{
-    if (!pEax || !pEbx || !pEcx || !pEdx)
-        return FALSE;
-    INT32 regs[4] = {0};
-    __try
-    {
-        __cpuid(regs, (INT32)FunctionId);
-        *pEax = (ULONG)regs[0];
-        *pEbx = (ULONG)regs[1];
-        *pEcx = (ULONG)regs[2];
-        *pEdx = (ULONG)regs[3];
-        return TRUE;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        *pEax = 0;
-        *pEbx = 0;
-        *pEcx = 0;
-        *pEdx = 0;
-        return FALSE;
-    }
-}
-
-static NTSTATUS DispatchCleanup(PDEVICE_OBJECT pDevObj, PIRP pIrp)
-{
-    UNREFERENCED_PARAMETER(pDevObj);
-    PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
-    if (pIrpStack && pIrpStack->FileObject)
-    {
-        Shm::CleanupByFileObject(pIrpStack->FileObject);
-        Auth::RevokeHandle(pIrpStack->FileObject);
-    }
-    pIrp->IoStatus.Status = STATUS_SUCCESS;
-    pIrp->IoStatus.Information = 0;
-    IoCompleteRequest(pIrp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS DispatchClose(PDEVICE_OBJECT pDevObj, PIRP pIrp)
-{
-    UNREFERENCED_PARAMETER(pDevObj);
-    PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
-    if (pIrpStack && pIrpStack->FileObject)
-    {
-        Shm::CleanupByFileObject(pIrpStack->FileObject);
-        Auth::RevokeHandle(pIrpStack->FileObject);
-    }
-    DBG("[*] DispatchClose: Handle closed");
-    pIrp->IoStatus.Status = STATUS_SUCCESS;
-    pIrp->IoStatus.Information = 0;
-    IoCompleteRequest(pIrp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS IoDeviceControl(PDEVICE_OBJECT pDevObj, PIRP pIrp)
-{
-    UNREFERENCED_PARAMETER(pDevObj);
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(pIrp);
-    ULONG ioControlCode = irpSp->Parameters.DeviceIoControl.IoControlCode;
-    ULONG inBufLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
-    ULONG outBufLen = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
-    PVOID inBuf = pIrp->AssociatedIrp.SystemBuffer;
-    PVOID outBuf = pIrp->AssociatedIrp.SystemBuffer;
-    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
-    ULONG_PTR bytesReturned = 0;
-
-    UNREFERENCED_PARAMETER(outBufLen);
-    UNREFERENCED_PARAMETER(outBuf);
-
-    if (!Auth::VerifyIoctlAuthorized(irpSp->FileObject))
-    {
-        pIrp->IoStatus.Status = STATUS_ACCESS_DENIED;
-        pIrp->IoStatus.Information = 0;
-        IoCompleteRequest(pIrp, IO_NO_INCREMENT);
-        return STATUS_ACCESS_DENIED;
-    }
-
-    switch (ioControlCode)
-    {
-    case IOCTL_MK_GET_STATUS:
-        status = STATUS_SUCCESS;
-        DBG("[*] IoDeviceControl: IOCTL_MK_GET_STATUS -> STATUS_SUCCESS");
-        break;
-    case IOCTL_MK_SEND_KEY:
-        if (!inBuf || inBufLen < sizeof(MK_KEY_INPUT_REQ))
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-        }
-        else
-        {
-            status = KeyboardInput::SendKey((const MK_KEY_INPUT_REQ *)inBuf);
-        }
-        break;
-    case IOCTL_MK_SET_WINDOW_TOPMOST:
-        if (!inBuf || inBufLen < sizeof(MK_SET_WINDOW_TOPMOST_REQ))
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-        }
-        else
-        {
-            status = KeyboardInput::SetWindowTopmost((const MK_SET_WINDOW_TOPMOST_REQ *)inBuf);
-        }
-        break;
-    case IOCTL_MK_SEND_MOUSE:
-        if (!inBuf || inBufLen < sizeof(MK_MOUSE_INPUT_REQ))
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-        }
-        else
-        {
-            status = KeyboardInput::SendMouse((const MK_MOUSE_INPUT_REQ *)inBuf);
-        }
-        break;
-    case IOCTL_MK_CLOSE_INPUT_DEVICE:
-        status = KeyboardInput::CloseDevice();
-        DBG("[+] IoDeviceControl: Closed input device state (0x%08X)", status);
-        break;
-    case IOCTL_MK_SHM_REGISTER:
-        status = Shm::HandleRegisterIoctl(irpSp->FileObject, inBuf, inBufLen, outBuf, outBufLen, &bytesReturned);
-        break;
-    case IOCTL_MK_SHM_UNREGISTER:
-        status = Shm::HandleUnregisterIoctl(irpSp->FileObject);
-        break;
-    case IOCTL_MK_SHM_BIND:
-        status = Shm::HandleBindIoctl(irpSp->FileObject, inBuf, inBufLen);
-        break;
-    case IOCTL_MK_SHM_COMMIT_LANE0:
-    case IOCTL_MK_SHM_COMMIT_LANE1:
-    case IOCTL_MK_SHM_COMMIT_LANE2:
-    case IOCTL_MK_SHM_COMMIT_LANE3:
-        status = Shm::HandleCommitIoctl(irpSp->FileObject, (ioControlCode - IOCTL_MK_SHM_COMMIT_LANE0) >> 2);
-        break;
-    default:
-        status = STATUS_INVALID_DEVICE_REQUEST;
-        DBG("[-] IoDeviceControl: Unknown IOCTL 0x%08X", ioControlCode);
-        break;
-    }
-
-    pIrp->IoStatus.Status = status;
-    pIrp->IoStatus.Information = bytesReturned;
-    IoCompleteRequest(pIrp, IO_NO_INCREMENT);
-    return status;
-}
-
 static VOID DriverUnload(PDRIVER_OBJECT pDriverObj)
 {
     UNREFERENCED_PARAMETER(pDriverObj);
@@ -625,28 +295,14 @@ static VOID DriverUnload(PDRIVER_OBJECT pDriverObj)
 #endif
 
     Shm::Shutdown();
+    KeyboardInput::CloseDevice();
     Auth::Reset();
     LeechCoreEngine::Cleanup();
 
-    if (UserVar)
+    if (UserVar && UserVar->Func.ExFreePoolWithTag)
     {
-        if (g_SymbolicLinkCreated && UserVar->Func.IoDeleteSymbolicLink)
-        {
-            UserVar->Func.IoDeleteSymbolicLink(&g_SymbolicLinkName);
-            g_SymbolicLinkCreated = FALSE;
-            DBG("[+] DriverUnload: Deleted symbolic link");
-        }
-        if (g_pDeviceObject && UserVar->Func.IoDeleteDevice)
-        {
-            UserVar->Func.IoDeleteDevice(g_pDeviceObject);
-            g_pDeviceObject = NULL;
-            DBG("[+] DriverUnload: Deleted device object");
-        }
-        if (UserVar->Func.ExFreePoolWithTag)
-        {
-            g_pGlobalUserVar = NULL;
-            UserVar->Func.ExFreePoolWithTag(UserVar, MK_POOL_TAG);
-        }
+        g_pGlobalUserVar = NULL;
+        UserVar->Func.ExFreePoolWithTag(UserVar, MK_POOL_TAG);
     }
     DBG("[+] DriverUnload: Unload complete");
 }
@@ -735,61 +391,118 @@ NTSTATUS DriverMain::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
     {
         Auth::Initialize();
         pDriverObj->DriverUnload = DriverUnload;
-        pDriverObj->MajorFunction[IRP_MJ_CREATE] = DispatchCreate;
-        pDriverObj->MajorFunction[IRP_MJ_CLEANUP] = DispatchCleanup;
-        pDriverObj->MajorFunction[IRP_MJ_CLOSE] = DispatchClose;
-        pDriverObj->MajorFunction[IRP_MJ_DEVICE_CONTROL] = IoDeviceControl;
-        Shm::Initialize(pDriverObj, UserVar);
-
-        static const WCHAR s_EncDev[] = {
-            (WCHAR)(L'\\' ^ 0xA5A5), (WCHAR)(L'D' ^ 0xA5A5), (WCHAR)(L'e' ^ 0xA5A5), (WCHAR)(L'v' ^ 0xA5A5),
-            (WCHAR)(L'i' ^ 0xA5A5),  (WCHAR)(L'c' ^ 0xA5A5), (WCHAR)(L'e' ^ 0xA5A5), (WCHAR)(L'\\' ^ 0xA5A5),
-            (WCHAR)(L'M' ^ 0xA5A5),  (WCHAR)(L's' ^ 0xA5A5), (WCHAR)(L'N' ^ 0xA5A5), (WCHAR)(L'e' ^ 0xA5A5),
-            (WCHAR)(L't' ^ 0xA5A5),  (WCHAR)(L'E' ^ 0xA5A5), (WCHAR)(L'n' ^ 0xA5A5), (WCHAR)(L'd' ^ 0xA5A5),
-            (WCHAR)(L'p' ^ 0xA5A5),  (WCHAR)(L'o' ^ 0xA5A5), (WCHAR)(L'i' ^ 0xA5A5), (WCHAR)(L'n' ^ 0xA5A5),
-            (WCHAR)(L't' ^ 0xA5A5),  (WCHAR)(0 ^ 0xA5A5)};
-        static const WCHAR s_EncDos[] = {
-            (WCHAR)(L'\\' ^ 0x5A5A), (WCHAR)(L'D' ^ 0x5A5A), (WCHAR)(L'o' ^ 0x5A5A), (WCHAR)(L's' ^ 0x5A5A),
-            (WCHAR)(L'D' ^ 0x5A5A),  (WCHAR)(L'e' ^ 0x5A5A), (WCHAR)(L'v' ^ 0x5A5A), (WCHAR)(L'i' ^ 0x5A5A),
-            (WCHAR)(L'c' ^ 0x5A5A),  (WCHAR)(L'e' ^ 0x5A5A), (WCHAR)(L's' ^ 0x5A5A), (WCHAR)(L'\\' ^ 0x5A5A),
-            (WCHAR)(L'M' ^ 0x5A5A),  (WCHAR)(L's' ^ 0x5A5A), (WCHAR)(L'N' ^ 0x5A5A), (WCHAR)(L'e' ^ 0x5A5A),
-            (WCHAR)(L't' ^ 0x5A5A),  (WCHAR)(L'E' ^ 0x5A5A), (WCHAR)(L'n' ^ 0x5A5A), (WCHAR)(L'd' ^ 0x5A5A),
-            (WCHAR)(L'p' ^ 0x5A5A),  (WCHAR)(L'o' ^ 0x5A5A), (WCHAR)(L'i' ^ 0x5A5A), (WCHAR)(L'n' ^ 0x5A5A),
-            (WCHAR)(L't' ^ 0x5A5A),  (WCHAR)(0 ^ 0x5A5A)};
-        static WCHAR s_DecDev[sizeof(s_EncDev) / sizeof(WCHAR)] = {0};
-        static WCHAR s_DecDos[sizeof(s_EncDos) / sizeof(WCHAR)] = {0};
-        for (SIZE_T i = 0; i < sizeof(s_EncDev) / sizeof(WCHAR); i++)
-            s_DecDev[i] = (WCHAR)(s_EncDev[i] ^ 0xA5A5);
-        for (SIZE_T i = 0; i < sizeof(s_EncDos) / sizeof(WCHAR); i++)
-            s_DecDos[i] = (WCHAR)(s_EncDos[i] ^ 0x5A5A);
-
-        UserVar->Func.RtlInitUnicodeString(&g_DeviceName, s_DecDev);
-        UserVar->Func.RtlInitUnicodeString(&g_SymbolicLinkName, s_DecDos);
-        status = UserVar->Func.IoCreateDevice(pDriverObj, 0, &g_DeviceName, FILE_DEVICE_UNKNOWN,
-                                              FILE_DEVICE_SECURE_OPEN, FALSE, &g_pDeviceObject);
+        status = Shm::Initialize(pDriverObj, UserVar);
         if (!NT_SUCCESS(status))
         {
-            DBG("[-] NormalSCM: IoCreateDevice failed (0x%08X)", status);
+            DBG("[-] NormalSCM: Shm::Initialize failed (0x%08X)", status);
             DriverUnload(pDriverObj);
             return status;
         }
-        g_pDeviceObject->Flags |= DO_BUFFERED_IO;
-        g_pDeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
-
-        status = UserVar->Func.IoCreateSymbolicLink(&g_SymbolicLinkName, &g_DeviceName);
-        if (status == ((NTSTATUS)0xC0000035L))
-        {
-            UserVar->Func.IoDeleteSymbolicLink(&g_SymbolicLinkName);
-            status = UserVar->Func.IoCreateSymbolicLink(&g_SymbolicLinkName, &g_DeviceName);
-        }
-        g_SymbolicLinkCreated = NT_SUCCESS(status) ? TRUE : FALSE;
-        DBG("[+] NormalSCM: Device=%wZ Symlink=%wZ (Created=%d, status=0x%08X)", &g_DeviceName, &g_SymbolicLinkName,
-            (int)g_SymbolicLinkCreated, status);
+        DBG("[+] NormalSCM: Zero-IOCTL SHM Control Mailbox ready");
     }
 
     return STATUS_SUCCESS;
 }
 
+
+BOOLEAN MachenikeReadMsrSafe(ULONG MsrIndex, PULONG64 pValue)
+{
+    if (!pValue)
+        return FALSE;
+    __try
+    {
+        *pValue = __readmsr(MsrIndex);
+        return TRUE;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *pValue = 0;
+        return FALSE;
+    }
+}
+
+BOOLEAN MachenikeGetCpuid(ULONG FunctionId, PULONG pEax, PULONG pEbx, PULONG pEcx, PULONG pEdx)
+{
+    if (!pEax || !pEbx || !pEcx || !pEdx)
+        return FALSE;
+    INT32 regs[4] = {0};
+    __try
+    {
+        __cpuid(regs, (INT32)FunctionId);
+        *pEax = (ULONG)regs[0];
+        *pEbx = (ULONG)regs[1];
+        *pEcx = (ULONG)regs[2];
+        *pEdx = (ULONG)regs[3];
+        return TRUE;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *pEax = 0;
+        *pEbx = 0;
+        *pEcx = 0;
+        *pEdx = 0;
+        return FALSE;
+    }
+}
+
+VOID DriverMain::ResolveTargetProcessInfo(ULONG64 pid, ULONG64 *outCr3, ULONG64 *outBase)
+{
+    if (outCr3)
+        *outCr3 = 0;
+    if (outBase)
+        *outBase = 0;
+
+    MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
+    if (!pid || !uv || !uv->Func.PsLookupProcessByProcessId || !uv->Func.ObfDereferenceObject)
+        return;
+
+    PEPROCESS pProc = NULL;
+    if (!NT_SUCCESS(uv->Func.PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &pProc)) || !pProc)
+        return;
+
+    if (uv->Func.PsGetProcessExitStatus && uv->Func.PsGetProcessExitStatus(pProc) != STATUS_PENDING)
+    {
+        uv->Func.ObfDereferenceObject(pProc);
+        return;
+    }
+
+    ULONG64 cr3 = 0;
+    __try
+    {
+        cr3 = *(volatile PULONG64)((PUCHAR)pProc + 0x28);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        cr3 = 0;
+    }
+    if (cr3 == 0 && uv->Func.KeStackAttachProcess && uv->Func.KeUnstackDetachProcess)
+    {
+        KAPC_STATE apc = {};
+        uv->Func.KeStackAttachProcess(pProc, &apc);
+        cr3 = __readcr3();
+        uv->Func.KeUnstackDetachProcess(&apc);
+    }
+
+    ULONG64 base = 0;
+    if (uv->Func.PsGetProcessSectionBaseAddress)
+    {
+        __try
+        {
+            base = (ULONG64)(ULONG_PTR)uv->Func.PsGetProcessSectionBaseAddress(pProc);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            base = 0;
+        }
+    }
+
+    uv->Func.ObfDereferenceObject(pProc);
+
+    if (outCr3)
+        *outCr3 = cr3;
+    if (outBase)
+        *outBase = base;
+}
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegistryPath)
 {

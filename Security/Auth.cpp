@@ -1,11 +1,11 @@
-#include "Auth.h"
+﻿#include "Auth.h"
 #include "Utils.h"
 #include <intrin.h>
 
-ULONG64 Auth::s_HandleSecret = 0;
 volatile ULONG64 Auth::s_AuthInvariantA = 0;
 volatile ULONG64 Auth::s_AuthInvariantB = 0;
 volatile LONG Auth::s_AuthorizedPid = 0;
+ULONG64 Auth::s_AuthorizedCookie = 0;
 volatile LONG Auth::s_HeartbeatOk = 0;
 volatile LONG Auth::s_HandshakeInitialized = 0;
 volatile LONG64 Auth::s_LastHeartbeat100ns = 0;
@@ -13,7 +13,6 @@ ULONG64 Auth::s_SessionCryptKey = 0;
 ULONG64 Auth::s_CurrentDriverChallenge = 0;
 ULONG64 Auth::s_ChallengeSeq = 0;
 ULONG Auth::s_GoldenCodeHash = 0;
-PFILE_OBJECT Auth::s_PrimaryFileObj = NULL;
 CHAR Auth::s_CardKey[64] = {};
 
 static VOID DeriveSessionSipKey(IN ULONG64 sessionCryptKey, OUT UCHAR outKey16[16])
@@ -50,9 +49,6 @@ static ULONG64 ComputeRoleResponse(IN ULONG64 sessionCryptKey, IN ULONG64 challe
 VOID Auth::Initialize(VOID)
 {
     Reset();
-    s_HandleSecret = __rdtsc() ^ (ULONG64)(ULONG_PTR)g_pGlobalUserVar ^ 0xB492A3F15C6E8127ULL;
-    if (s_HandleSecret == 0)
-        s_HandleSecret = 0xB492A3F15C6E8127ULL;
     s_GoldenCodeHash = Utils::CalcAdler32((const UCHAR *)&Auth::HandleShmHeartbeat, 64);
 }
 
@@ -61,13 +57,13 @@ VOID Auth::Reset(VOID)
     _InterlockedExchange(&s_HeartbeatOk, 0);
     _InterlockedExchange(&s_HandshakeInitialized, 0);
     _InterlockedExchange(&s_AuthorizedPid, 0);
+    s_AuthorizedCookie = 0;
     s_AuthInvariantA = 0;
     s_AuthInvariantB = 0;
     s_LastHeartbeat100ns = 0;
     s_SessionCryptKey = 0;
     s_CurrentDriverChallenge = 0;
     s_ChallengeSeq = 0;
-    s_PrimaryFileObj = NULL;
     RtlSecureZeroMemory(s_CardKey, sizeof(s_CardKey));
 }
 
@@ -86,7 +82,7 @@ ULONG Auth::CalcToken(IN ULONGLONG counter, IN ULONG pid)
 
 BOOLEAN Auth::ValidateDynamicToken(IN ULONG token, IN ULONG pid)
 {
-#if NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(token);
     UNREFERENCED_PARAMETER(pid);
     return TRUE;
@@ -113,9 +109,9 @@ BOOLEAN Auth::ValidateDynamicToken(IN ULONG token, IN ULONG pid)
 #endif
 }
 
-BOOLEAN Auth::ActivatePrimarySession(IN PFILE_OBJECT fo, IN ULONG pid, IN const DRV_BOOT_CONFIG_EX *cfgEx)
+BOOLEAN Auth::ActivatePrimarySession(IN ULONG pid, IN ULONG64 cookie, IN const DRV_BOOT_CONFIG_EX *cfgEx)
 {
-    if (!fo || pid == 0 || !cfgEx || cfgEx->Base.Magic != DRV_BOOT_CONFIG_MAGIC)
+    if (pid == 0 || cookie == 0 || !cfgEx || cfgEx->Base.Magic != DRV_BOOT_CONFIG_MAGIC)
         return FALSE;
 
     BOOLEAN nonZeroToken = FALSE;
@@ -134,70 +130,22 @@ BOOLEAN Auth::ActivatePrimarySession(IN PFILE_OBJECT fo, IN ULONG pid, IN const 
     if (sessKey == 0)
         sessKey = 0x517CC1B727220A95ULL;
 
-    ULONG64 seed = __rdtsc() ^ (ULONG64)(ULONG_PTR)fo ^ ((ULONG64)pid << 21);
+    ULONG64 seed = __rdtsc() ^ cookie ^ ((ULONG64)pid << 21);
     s_SessionCryptKey = sessKey;
+    s_AuthorizedCookie = cookie;
     s_AuthInvariantA = seed;
     s_AuthInvariantB = seed ^ kAuthInvariantMagic;
     _InterlockedExchange(&s_AuthorizedPid, (LONG)pid);
     _InterlockedExchange(&s_HandshakeInitialized, 0);
-    // 强制在注册 SHM 后先通过首轮 MK_SHM_OP_AUTH_HEARTBEAT 才放行内存读写业务 Op
+    // 强制在建连 SHM 后先通过首轮 MK_SHM_OP_AUTH_HEARTBEAT 才放行内存读写业务 Op
     _InterlockedExchange(&s_HeartbeatOk, 0);
     s_LastHeartbeat100ns = (LONG64)ReadInterruptTime100ns();
     s_CurrentDriverChallenge = 0;
-    s_PrimaryFileObj = fo;
 
     for (SIZE_T i = 0; i < sizeof(s_CardKey); i++)
         s_CardKey[i] = cfgEx->CardKey[i];
     s_CardKey[sizeof(s_CardKey) - 1] = '\0';
-
-    fo->FsContext2 = (PVOID)MakeHandleTag(fo, pid);
     return TRUE;
-}
-
-BOOLEAN Auth::AuthorizeAuxHandle(IN PFILE_OBJECT fo, IN ULONG pid)
-{
-#if NO_AUTH
-    if (fo && pid != 0)
-        fo->FsContext2 = (PVOID)MakeHandleTag(fo, pid);
-    return TRUE;
-#else
-    if (!fo || pid == 0)
-        return FALSE;
-    if ((s_AuthInvariantA ^ s_AuthInvariantB) != kAuthInvariantMagic)
-        return FALSE;
-    if (pid != (ULONG)s_AuthorizedPid)
-        return FALSE;
-    fo->FsContext2 = (PVOID)MakeHandleTag(fo, pid);
-    return TRUE;
-#endif
-}
-
-VOID Auth::RevokeHandle(IN PFILE_OBJECT fo)
-{
-    if (!fo)
-        return;
-    fo->FsContext2 = NULL;
-    if (s_PrimaryFileObj == fo)
-    {
-        Reset();
-    }
-}
-
-BOOLEAN Auth::VerifyIoctlAuthorized(IN PFILE_OBJECT fo)
-{
-#if NO_AUTH
-    UNREFERENCED_PARAMETER(fo);
-    return TRUE;
-#else
-    if (!fo || !g_pGlobalUserVar || !g_pGlobalUserVar->Func.PsGetCurrentProcessId)
-        return FALSE;
-    if ((s_AuthInvariantA ^ s_AuthInvariantB) != kAuthInvariantMagic)
-        return FALSE;
-    ULONG pid = (ULONG)(ULONG_PTR)g_pGlobalUserVar->Func.PsGetCurrentProcessId();
-    if (pid == 0 || pid != (ULONG)s_AuthorizedPid)
-        return FALSE;
-    return ((ULONG_PTR)fo->FsContext2 == MakeHandleTag(fo, pid)) ? TRUE : FALSE;
-#endif
 }
 
 NTSTATUS Auth::HandleShmHeartbeat(IN ULONG pid, IN const MK_SHM_AUTH_HEARTBEAT_REQ *req,
@@ -213,7 +161,7 @@ NTSTATUS Auth::HandleShmHeartbeat(IN ULONG pid, IN const MK_SHM_AUTH_HEARTBEAT_R
     if (!req)
         return STATUS_INVALID_PARAMETER;
 
-#if NO_AUTH
+#if !ENABLE_AUTH
     ULONG64 key = s_SessionCryptKey ? s_SessionCryptKey : 0x517CC1B727220A95ULL;
     ULONG64 drvResp = ComputeRoleResponse(key, req->ClientChallenge, pid, 0x21433244U); // 'D2C!'
     ULONG64 nextCh = __rdtsc() ^ (ReadInterruptTime100ns() << 7) ^ (++s_ChallengeSeq);

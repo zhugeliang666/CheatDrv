@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "loader_common.h"
+#include "shm_client.h"
 #include <winsvc.h>
 
 // ============================================================
@@ -49,38 +50,25 @@ inline bool StopAndRemoveService(SC_HANDLE hSCManager, const wchar_t* serviceNam
 
 inline bool ActivateDriverTransport(const DRV_BOOT_CONFIG* pBootConfig, const DRV_BOOT_CONFIG_EX* pBootConfigEx = nullptr)
 {
-    if (!pBootConfig && !pBootConfigEx) {
-        LOG_ERR("ActivateDriverTransport: pBootConfig is null!");
-        return false;
-    }
-
     const DRV_BOOT_CONFIG* pEffectiveConfig = pBootConfig ? pBootConfig : (pBootConfigEx ? &pBootConfigEx->Base : nullptr);
-    if (!pEffectiveConfig) return false;
+    if (!pEffectiveConfig && !pBootConfigEx) {
+        return ShmClient::PingAndActivateBootConfig(nullptr);
+    }
 
     const wchar_t* modeStr = L"TCP";
-    if (pEffectiveConfig->TransportMode == DRV_TRANSPORT_UDP) modeStr = L"UDP";
-    else if (pEffectiveConfig->TransportMode == DRV_TRANSPORT_USB) modeStr = L"USB";
-    else if (pEffectiveConfig->TransportMode == DRV_TRANSPORT_RAW_ETH) modeStr = L"RawEthernet (0x8844)";
+    if (pEffectiveConfig) {
+        if (pEffectiveConfig->TransportMode == DRV_TRANSPORT_UDP) modeStr = L"UDP";
+        else if (pEffectiveConfig->TransportMode == DRV_TRANSPORT_USB) modeStr = L"USB";
+        else if (pEffectiveConfig->TransportMode == DRV_TRANSPORT_RAW_ETH) modeStr = L"RawEthernet (0x8844)";
+    }
 
-    LOG_INFO("ActivateDriverTransport: Opening driver device '%ls' with dynamic Token & BootConfig payload...", MK_USER_DEVICE_NAME);
-
-    HANDLE hDevice = OpenDriverDeviceCompatible(
-        MK_USER_DEVICE_NAME,
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        1,
-        0,
-        pBootConfigEx
-    );
-
-    if (hDevice == INVALID_HANDLE_VALUE) {
-        DWORD gle = GetLastError();
-        LOG_ERR("ActivateDriverTransport: Failed to open '%ls' and activate transport (GLE=%lu)", MK_USER_DEVICE_NAME, gle);
+    LOG_INFO("ActivateDriverTransport: Connecting via Zero-IOCTL SHM Control Mailbox (%ls)...", MK_CTL_SECTION_NAME);
+    if (!ShmClient::PingAndActivateBootConfig(pBootConfigEx)) {
+        LOG_ERR("ActivateDriverTransport: SHM Control Mailbox handshake failed (GLE=%lu)", GetLastError());
         return false;
     }
 
-    LOG_OK("ActivateDriverTransport: Successfully started [%ls] transport in kernel driver via CreateFile!", modeStr);
-    CloseHandle(hDevice);
+    LOG_OK("ActivateDriverTransport: Successfully activated [%ls] runtime via Zero-IOCTL Control Mailbox!", modeStr);
     return true;
 }
 
@@ -110,8 +98,9 @@ inline bool LoadDrvWskViaSCM(const wchar_t* drvPath, const wchar_t* serviceName 
         return false;
     }
 
-    // 清理旧版遗留的 mswsk 服务
+    // 清理旧版遗留的非伪装服务
     StopAndRemoveService(hSCManager, L"mswsk");
+    StopAndRemoveService(hSCManager, L"MapleDrv");
 
     if (forceReload) {
         LOG_WARN("LoadDrvWskViaSCM: Force reload requested, stopping and removing existing service '%ls'...", effectiveSvcName);

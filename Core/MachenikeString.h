@@ -224,3 +224,15 @@
 #define str_ZwSetValueKey (0x8CAAC413)
 #define str_KeSetPriorityThread (0xD8822E76)
 #define str_ExEventObjectType (0x80B86FC0)
+
+/* Zero-IAT 无 IOCTL 控制信箱 / 事件 / 安全描述符扩展 Hash */
+#define str_ZwCreateSection (0xD3DF5C2C)
+#define str_ZwCreateEvent (0x84CBAF21)
+#define str_ZwOpenEvent (0xAA9F2F93)
+#define str_MmMapViewInSystemSpace (0xC38F2E91)
+#define str_MmUnmapViewInSystemSpace (0x8A796ECA)
+#define str_RtlCreateSecurityDescriptor (0x6643E9D5)
+#define str_RtlSetDaclSecurityDescriptor (0xBE1D8D0D)
+#define str_RtlCreateAcl (0x9D275DC4)
+#define str_RtlAddAccessAllowedAce (0xFFB64476)
+#define str_SeExports (0x2ABE40ED)

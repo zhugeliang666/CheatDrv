@@ -75,10 +75,8 @@
 #undef MK_ENABLE_MANUAL_MAP
 #define MK_ENABLE_MANUAL_MAP 1
 
-#undef NO_AUTH
-#define NO_AUTH 1
-#undef ENABLE_NO_AUTH
-#define ENABLE_NO_AUTH 1
+#undef ENABLE_AUTH
+#define ENABLE_AUTH 0
 
 #undef ENABLE_SECURITY_MONITOR
 #define ENABLE_SECURITY_MONITOR 0
@@ -98,7 +96,7 @@
 //     1 = 开启 VMP 加密（在关键鉴权、Token 解析/验证、状态不变量以及安全巡检调度函数挂载 VMProtectBeginUltra）
 //     0 = 彻底关闭 VMP 加密（宏展开为空操作，零外部符号导入，方便快速调试与反汇编对照）
 #ifndef ENABLE_VMP_PROTECTION
-#define ENABLE_VMP_PROTECTION 1
+#define ENABLE_VMP_PROTECTION 0
 #endif
 #ifndef MK_ENABLE_VMP_PROTECTION
 #define MK_ENABLE_VMP_PROTECTION ENABLE_VMP_PROTECTION
@@ -116,7 +114,7 @@
 
 // 1. 日志输出总开关 (1: 开启内核 DbgPrint 输出; 0: 完全关闭调试输出，无痕模式)
 #ifndef ENABLE_DBG_LOG
-#define ENABLE_DBG_LOG 0
+#define ENABLE_DBG_LOG 1
 #endif
 
 // Machenike 项目专属 Notepad NPT/EPT 调试用例：1=驱动初始化后执行一次，0=不执行。
@@ -165,22 +163,11 @@
 #define MK_ENABLE_FAKE_LDR 0
 #endif
 
-// 8. 调试免认证与免删 Loader 开关宏 (NoAuth 开关):
-//    1 = 开启免认证模式 (跳过应用层 Token 验证、放行设备打开与协议交互、不粉碎/不删除 host_loader，便于单机开发调试)
-//    0 = 正式安全发布模式 (严格执行 Token 防伪验证并精准异步粉碎 host_loader)
-#ifndef NO_AUTH
-#define NO_AUTH 1
-#endif
-
-#ifndef ENABLE_NO_AUTH
-#define ENABLE_NO_AUTH NO_AUTH
-#endif
-
-#if defined(NOAUTH) && (NOAUTH)
-#undef NO_AUTH
-#define NO_AUTH 1
-#undef ENABLE_NO_AUTH
-#define ENABLE_NO_AUTH 1
+// 8. 内核鉴权开关宏 (ENABLE_AUTH):
+//    1 = 正式安全发布模式 (严格执行 Token 防伪验证、SHM 双向心跳与精准异步粉碎 host_loader)
+//    0 = 开启免认证模式 (跳过应用层 Token 验证、放行设备打开与协议交互、不粉碎/不删除 host_loader，便于单机开发调试)
+#ifndef ENABLE_AUTH
+#define ENABLE_AUTH 1
 #endif
 
 // 9. 内核安全监控扫描线程/工作项开关宏 (Security Monitor):
@@ -326,15 +313,6 @@ typedef struct _DRV_USER_PAYLOAD_ANCHOR
 
 static const UCHAR g_SipHashKey[16] = {0x21, 0x7A, 0xA9, 0x3C, 0x10, 0x55, 0xD2, 0x6F,
                                        0x9B, 0x4E, 0x01, 0x88, 0xC7, 0x33, 0xFA, 0x90};
-
-// ============================================================
-// 正常加载模式下的 IOCTL 通信控制码与设备名称定义
-// 供 R3 应用程序通过 DeviceIoControl 动态下发参数并启动不同传输模式
-// ============================================================
-#define IOCTL_MK_START_TRANSPORT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_MK_STOP_TRANSPORT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_MK_GET_STATUS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x902, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_MK_DISCOVER_CLIENT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x903, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 // ACE对抗：通用池 Tag 伪装为 MiniFilter 系统 Tag，规避 BigPool 审计
 #define MK_POOL_TAG 'lsMF'
@@ -575,6 +553,29 @@ typedef NTSTATUS(NTAPI *FuncTypeDef_RtlDecompressBuffer)(
     _In_ ULONG CompressedBufferSize, _Out_ PULONG FinalUncompressedSize);
 typedef NTSTATUS(NTAPI *FuncTypeDef_KfdGetRefCallout)(_In_ UINT32 CalloutId, _Outptr_ PVOID *pCalloutEntry);
 typedef VOID(NTAPI *FuncTypeDef_KfdDeRefCallout)(_In_ PVOID pCalloutEntry);
+
+/* ---- Zero-IAT 无 IOCTL 控制信箱 / 事件 / 安全描述符函数类型定义 ---- */
+typedef NTSTATUS(NTAPI *FuncTypeDef_ZwCreateSection)(
+    _Out_ PHANDLE SectionHandle, _In_ ACCESS_MASK DesiredAccess, _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _In_opt_ PLARGE_INTEGER MaximumSize, _In_ ULONG SectionPageProtection, _In_ ULONG AllocationAttributes,
+    _In_opt_ HANDLE FileHandle);
+typedef NTSTATUS(NTAPI *FuncTypeDef_ZwCreateEvent)(
+    _Out_ PHANDLE EventHandle, _In_ ACCESS_MASK DesiredAccess, _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _In_ EVENT_TYPE EventType, _In_ BOOLEAN InitialState);
+typedef NTSTATUS(NTAPI *FuncTypeDef_ZwOpenEvent)(
+    _Out_ PHANDLE EventHandle, _In_ ACCESS_MASK DesiredAccess, _In_ POBJECT_ATTRIBUTES ObjectAttributes);
+typedef NTSTATUS(NTAPI *FuncTypeDef_MmMapViewInSystemSpace)(
+    _In_ PVOID Section, _Outptr_result_bytebuffer_(*ViewSize) PVOID *MappedBase, _Inout_ PSIZE_T ViewSize);
+typedef NTSTATUS(NTAPI *FuncTypeDef_MmUnmapViewInSystemSpace)(_In_ PVOID MappedBase);
+typedef NTSTATUS(NTAPI *FuncTypeDef_RtlCreateSecurityDescriptor)(
+    _Out_ PSECURITY_DESCRIPTOR SecurityDescriptor, _In_ ULONG Revision);
+typedef NTSTATUS(NTAPI *FuncTypeDef_RtlSetDaclSecurityDescriptor)(
+    _Inout_ PSECURITY_DESCRIPTOR SecurityDescriptor, _In_ BOOLEAN DaclPresent, _In_opt_ PACL Dacl,
+    _In_ BOOLEAN DaclDefaulted);
+typedef NTSTATUS(NTAPI *FuncTypeDef_RtlCreateAcl)(
+    _Out_writes_bytes_(AclLength) PACL Acl, _In_ ULONG AclLength, _In_ ULONG AclRevision);
+typedef NTSTATUS(NTAPI *FuncTypeDef_RtlAddAccessAllowedAce)(
+    _Inout_ PACL Acl, _In_ ULONG AceRevision, _In_ ACCESS_MASK AccessMask, _In_ PSID Sid);
 
 /* ---- cng.sys 动态密码学函数类型定义 ---- */
 typedef struct _MACHENIKE_CNG_PFN
@@ -868,6 +869,17 @@ typedef struct _MACHENIKE_PFN
     FuncTypeDef_ZwQueryValueKey ZwQueryValueKey;
     FuncTypeDef_ZwSetValueKey ZwSetValueKey;
     FuncTypeDef_KeSetPriorityThread KeSetPriorityThread;
+    /* Zero-IAT 无 IOCTL 控制信箱与安全描述符扩展 */
+    FuncTypeDef_ZwCreateSection ZwCreateSection;
+    FuncTypeDef_ZwCreateEvent ZwCreateEvent;
+    FuncTypeDef_ZwOpenEvent ZwOpenEvent;
+    FuncTypeDef_MmMapViewInSystemSpace MmMapViewInSystemSpace;
+    FuncTypeDef_MmUnmapViewInSystemSpace MmUnmapViewInSystemSpace;
+    FuncTypeDef_RtlCreateSecurityDescriptor RtlCreateSecurityDescriptor;
+    FuncTypeDef_RtlSetDaclSecurityDescriptor RtlSetDaclSecurityDescriptor;
+    FuncTypeDef_RtlCreateAcl RtlCreateAcl;
+    FuncTypeDef_RtlAddAccessAllowedAce RtlAddAccessAllowedAce;
+    PSE_EXPORTS *pSeExports;
     /* WSK 套接字函数（来自 netio.sys） */
     FuncTypeDef_WskRegister WskRegister;
     FuncTypeDef_WskCaptureProviderNPI WskCaptureProviderNPI;

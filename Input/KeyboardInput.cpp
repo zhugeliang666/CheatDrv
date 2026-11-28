@@ -51,6 +51,54 @@ static ULONG s_KbdTargetCount = 0;
 static INPUT_TARGET_SLOT s_MouTargets[MAX_KBD_TARGETS] = {};
 static ULONG s_MouTargetCount = 0;
 
+static KEVENT s_InputAbortEvent = {};
+static volatile LONG s_InputAbortInit = 0;
+
+static VOID EnsureInputAbortEventInit(VOID)
+{
+    if (_InterlockedCompareExchange(&s_InputAbortInit, 1, 1) == 1)
+        return;
+    MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
+    if (uv && uv->Func.KeInitializeEvent)
+    {
+        if (_InterlockedCompareExchange(&s_InputAbortInit, 2, 0) == 0)
+        {
+            uv->Func.KeInitializeEvent(&s_InputAbortEvent, NotificationEvent, FALSE);
+            _InterlockedExchange(&s_InputAbortInit, 1);
+        }
+        else
+        {
+            while (_InterlockedCompareExchange(&s_InputAbortInit, 1, 1) != 1)
+                _mm_pause();
+        }
+    }
+}
+
+static __forceinline BOOLEAN KbdIsValidPtr(_In_opt_ PVOID Ptr)
+{
+    MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
+    return (Ptr && uv && uv->Func.MmIsAddressValid) ? uv->Func.MmIsAddressValid(Ptr) : FALSE;
+}
+
+static __forceinline KIRQL KbdGetCurrentIrql(VOID)
+{
+    MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
+    return (uv && uv->Func.KeGetCurrentIrql) ? uv->Func.KeGetCurrentIrql() : PASSIVE_LEVEL;
+}
+
+static __forceinline VOID KbdZeroMem(_Out_writes_bytes_all_(Len) PVOID Dst, _In_ SIZE_T Len)
+{
+    MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
+    if (uv && uv->Func.RtlZeroMemory)
+    {
+        uv->Func.RtlZeroMemory(Dst, Len);
+        return;
+    }
+    PUCHAR p = (PUCHAR)Dst;
+    for (SIZE_T i = 0; i < Len; i++)
+        p[i] = 0;
+}
+
 static BOOLEAN ContainsSubstrCaseless(PCWSTR pszStr, ULONG cchStr, PCWSTR pszSub)
 {
     if (!pszStr || !pszSub)
@@ -120,12 +168,12 @@ static BOOLEAN IsDeviceInDriverChain(PDRIVER_OBJECT pDrvObj, PDEVICE_OBJECT pTar
 static NTSTATUS OpenDriverObjectByPath(PCWSTR pszPath, OUT PDRIVER_OBJECT *ppDrvObj)
 {
     MACHENIKE_KERNEL_INTERFACE *UserVar = g_pGlobalUserVar;
-    if (!UserVar || !UserVar->Func.RtlInitUnicodeString || !UserVar->Func.ObReferenceObjectByName ||
+    if (!UserVar || !UserVar->Func.ObReferenceObjectByName ||
         !UserVar->Func.pIoDriverObjectType || !*UserVar->Func.pIoDriverObjectType)
         return STATUS_DEVICE_NOT_READY;
 
     UNICODE_STRING drvName = {};
-    UserVar->Func.RtlInitUnicodeString(&drvName, pszPath);
+    SafeInitUnicodeString(&drvName, pszPath);
     return UserVar->Func.ObReferenceObjectByName(&drvName, OBJ_CASE_INSENSITIVE, NULL, 0,
                                                   *UserVar->Func.pIoDriverObjectType, KernelMode, NULL,
                                                   (PVOID *)ppDrvObj);
@@ -240,6 +288,9 @@ static NTSTATUS ResolveInputClassTargets(
 
 static NTSTATUS ResolveKeyboardServiceCallback(VOID)
 {
+    EnsureInputAbortEventInit();
+    if (_InterlockedCompareExchange(&s_InputAbortInit, 1, 1) == 1 && g_pGlobalUserVar && g_pGlobalUserVar->Func.KeClearEvent)
+        g_pGlobalUserVar->Func.KeClearEvent(&s_InputAbortEvent);
     static const PCWSTR c_KbdPorts[] = {L"\\Driver\\Kbdhid", L"\\Driver\\i8042prt", L"\\Driver\\Termdd"};
     return ResolveInputClassTargets(L"kbdclass", L"\\Driver\\kbdclass", c_KbdPorts, ARRAY_SIZE(c_KbdPorts),
                                   s_KbdTargets, &s_KbdTargetCount);
@@ -247,6 +298,9 @@ static NTSTATUS ResolveKeyboardServiceCallback(VOID)
 
 static NTSTATUS ResolveMouseServiceCallback(VOID)
 {
+    EnsureInputAbortEventInit();
+    if (_InterlockedCompareExchange(&s_InputAbortInit, 1, 1) == 1 && g_pGlobalUserVar && g_pGlobalUserVar->Func.KeClearEvent)
+        g_pGlobalUserVar->Func.KeClearEvent(&s_InputAbortEvent);
     static const PCWSTR c_MouPorts[] = {L"\\Driver\\Mouhid", L"\\Driver\\i8042prt", L"\\Driver\\Termdd"};
     return ResolveInputClassTargets(L"mouclass", L"\\Driver\\MouClass", c_MouPorts, ARRAY_SIZE(c_MouPorts),
                                   s_MouTargets, &s_MouTargetCount);
@@ -344,17 +398,24 @@ static NTSTATUS InjectSingleMouse(
     return (totalConsumed > 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
-static VOID DelayMilliseconds(ULONG ms)
+static BOOLEAN DelayMilliseconds(ULONG ms)
 {
     MACHENIKE_KERNEL_INTERFACE *UserVar = g_pGlobalUserVar;
-    if (ms == 0 || !UserVar || !UserVar->Func.KeDelayExecutionThread || !UserVar->Func.KeGetCurrentIrql)
-        return;
-    if (UserVar->Func.KeGetCurrentIrql() >= DISPATCH_LEVEL)
-        return;
+    if (ms == 0 || !UserVar || KbdGetCurrentIrql() >= DISPATCH_LEVEL)
+        return TRUE;
 
     LARGE_INTEGER interval = {};
     interval.QuadPart = -10000LL * (LONGLONG)ms;
-    UserVar->Func.KeDelayExecutionThread(KernelMode, FALSE, &interval);
+
+    if (_InterlockedCompareExchange(&s_InputAbortInit, 1, 1) == 1 && UserVar->Func.KeWaitForSingleObject)
+    {
+        NTSTATUS st = UserVar->Func.KeWaitForSingleObject(&s_InputAbortEvent, Executive, KernelMode, FALSE, &interval);
+        return (st == STATUS_TIMEOUT) ? TRUE : FALSE;
+    }
+
+    if (UserVar->Func.KeDelayExecutionThread)
+        UserVar->Func.KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    return TRUE;
 }
 
 typedef struct _MODIFIER_MAP
@@ -436,19 +497,22 @@ NTSTATUS KeyboardInput::SendKey(_In_ const MK_KEY_INPUT_REQ *pReq)
             }
             else
             {
-                DelayMilliseconds(initialDelayMs);
-                ULONG elapsed = initialDelayMs;
-                while (elapsed < pReq->HoldMs)
+                if (DelayMilliseconds(initialDelayMs))
                 {
-                    ULONG step = pReq->HoldMs - elapsed;
-                    if (step > repeatIntervalMs)
-                        step = repeatIntervalMs;
-                    DelayMilliseconds(step);
-                    elapsed += step;
-                    if (elapsed < pReq->HoldMs)
+                    ULONG elapsed = initialDelayMs;
+                    while (elapsed < pReq->HoldMs)
                     {
-                        InjectSingleKey(pReq->UnitId, pReq->MakeCode, (USHORT)(extFlags | MK_KEY_FLAG_MAKE),
-                                        pReq->ExtraInformation);
+                        ULONG step = pReq->HoldMs - elapsed;
+                        if (step > repeatIntervalMs)
+                            step = repeatIntervalMs;
+                        if (!DelayMilliseconds(step))
+                            break;
+                        elapsed += step;
+                        if (elapsed < pReq->HoldMs)
+                        {
+                            InjectSingleKey(pReq->UnitId, pReq->MakeCode, (USHORT)(extFlags | MK_KEY_FLAG_MAKE),
+                                            pReq->ExtraInformation);
+                        }
                     }
                 }
             }
@@ -488,7 +552,7 @@ NTSTATUS KeyboardInput::SendMouse(_In_ const MK_MOUSE_INPUT_REQ *pReq)
 {
     if (!pReq)
         return STATUS_INVALID_PARAMETER;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (KbdGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_LEVEL;
 
     NTSTATUS status = ResolveMouseServiceCallback();
@@ -500,7 +564,8 @@ NTSTATUS KeyboardInput::SendMouse(_In_ const MK_MOUSE_INPUT_REQ *pReq)
         status = InjectSingleMouse(pReq->UnitId, pReq->Flags, 0, 0, pReq->LastX, pReq->LastY, pReq->ExtraInformation);
         if (!NT_SUCCESS(status))
             return status;
-        DelayMilliseconds(10);
+        if (!DelayMilliseconds(10))
+            return STATUS_CANCELLED;
         status = InjectSingleMouse(pReq->UnitId, pReq->Flags, MK_MOUSE_LEFT_DOWN, 0, pReq->LastX, pReq->LastY,
                                    pReq->ExtraInformation);
         if (!NT_SUCCESS(status))
@@ -514,415 +579,19 @@ NTSTATUS KeyboardInput::SendMouse(_In_ const MK_MOUSE_INPUT_REQ *pReq)
                              pReq->LastX, pReq->LastY, pReq->ExtraInformation);
 }
 
-typedef PVOID(NTAPI *PFN_PS_GET_CURRENT_THREAD_WIN32_THREAD)(VOID);
-typedef BOOLEAN(NTAPI *PFN_NT_USER_SET_WINDOW_POS)(
-    _In_ ULONG64 hWnd,
-    _In_ ULONG64 hWndInsertAfter,
-    _In_ int X,
-    _In_ int Y,
-    _In_ int cx,
-    _In_ int cy,
-    _In_ ULONG uFlags);
-typedef ULONG_PTR(NTAPI *PFN_NT_USER_CALL_HWND_LOCK)(
-    _In_ ULONG64 hWnd,
-    _In_ ULONG dwRoutine);
-typedef ULONG64(NTAPI *PFN_NT_USER_GET_FOREGROUND_WINDOW)(VOID);
-typedef ULONG_PTR(NTAPI *PFN_NT_USER_QUERY_WINDOW)(
-    _In_ ULONG64 hWnd,
-    _In_ ULONG Index);
-typedef BOOLEAN(NTAPI *PFN_NT_USER_ATTACH_THREAD_INPUT)(
-    _In_ ULONG idAttach,
-    _In_ ULONG idAttachTo,
-    _In_ BOOLEAN fAttach);
-typedef BOOLEAN(NTAPI *PFN_NT_USER_GET_WINDOW_PLACEMENT)(
-    _In_ ULONG64 hWnd,
-    _Inout_ PVOID lpwndpl);
-typedef BOOLEAN(NTAPI *PFN_NT_USER_SHOW_WINDOW)(
-    _In_ ULONG64 hWnd,
-    _In_ LONG nCmdShow);
-
-static PULONG s_pShadowWin32Table = NULL;
-static ULONG s_ShadowWin32Limit = 0;
-
-static PFN_NT_USER_SET_WINDOW_POS s_pfnCachedSetWindowPos = NULL;
-static PFN_NT_USER_CALL_HWND_LOCK s_pfnCachedCallHwndLock = NULL;
-static PFN_NT_USER_GET_FOREGROUND_WINDOW s_pfnCachedGetForegroundWindow = NULL;
-static PFN_NT_USER_QUERY_WINDOW s_pfnCachedQueryWindow = NULL;
-static PFN_NT_USER_ATTACH_THREAD_INPUT s_pfnCachedAttachThreadInput = NULL;
-static PFN_NT_USER_GET_WINDOW_PLACEMENT s_pfnCachedGetWindowPlacement = NULL;
-static PFN_NT_USER_SHOW_WINDOW s_pfnCachedShowWindow = NULL;
-static ULONG s_CachedHwndLockRoutine = 0;
-
-typedef PVOID(NTAPI *PFN_PS_GET_PROCESS_PEB)(_In_ PEPROCESS Process);
-
-static BOOLEAN IsUserPtr(const VOID *p)
+VOID KeyboardInput::AbortPendingWaits()
 {
-    ULONG_PTR v = (ULONG_PTR)p;
-    return v >= 0x10000ULL && v < 0x00007FFFFFFF0000ULL;
-}
-
-static PVOID FindUserModuleBaseByName(PCWSTR targetName)
-{
-    MACHENIKE_KERNEL_INTERFACE *UserVar = g_pGlobalUserVar;
-    if (!UserVar || !UserVar->KernelBase.QuadPart || !UserVar->Func.IoGetCurrentProcess)
-        return NULL;
-
-    ULONG_PTR pfnPebAddr = 0;
-    ULONG hashPeb = Utils::HashStringA("PsGetProcessPeb", 15, TRUE);
-    if (!Utils::GetModuleExport((ULONG_PTR)UserVar->KernelBase.QuadPart, hashPeb, &pfnPebAddr) || !pfnPebAddr)
-        return NULL;
-
-    PEPROCESS pProc = UserVar->Func.IoGetCurrentProcess();
-    if (!pProc)
-        return NULL;
-
-    PUCHAR pPeb = (PUCHAR)((PFN_PS_GET_PROCESS_PEB)pfnPebAddr)(pProc);
-    if (!IsUserPtr(pPeb))
-        return NULL;
-
-    PVOID result = NULL;
-    __try
-    {
-        PUCHAR pLdr = *(PUCHAR *)(pPeb + 0x18);
-        if (!IsUserPtr(pLdr))
-            return NULL;
-
-        PLIST_ENTRY pHead = (PLIST_ENTRY)(pLdr + 0x10);
-        PLIST_ENTRY pCur = pHead->Flink;
-        for (ULONG count = 0; count < 256 && IsUserPtr(pCur) && pCur != pHead; count++)
-        {
-            PUCHAR pEntry = (PUCHAR)pCur;
-            PVOID dllBase = *(PVOID *)(pEntry + 0x30);
-            USHORT nameLen = *(USHORT *)(pEntry + 0x58);
-            PWSTR nameBuf = *(PWSTR *)(pEntry + 0x60);
-
-            if (dllBase && IsUserPtr(dllBase) && nameLen > 0 && IsUserPtr(nameBuf))
-            {
-                ULONG cch = nameLen / sizeof(WCHAR);
-                if (ContainsSubstrCaseless(nameBuf, cch, targetName))
-                {
-                    result = dllBase;
-                    break;
-                }
-            }
-            pCur = pCur->Flink;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        result = NULL;
-    }
-    return result;
-}
-
-static ULONG ExtractWin32uSyscallFromUserExport(PVOID win32uBase, PCSTR funcName)
-{
-    if (!win32uBase || !funcName)
-        return 0;
-
-    ULONG cch = 0;
-    while (funcName[cch] != '\0')
-        cch++;
-
-    ULONG_PTR fnAddr = 0;
-    if (!Utils::GetModuleExport((ULONG_PTR)win32uBase, Utils::HashStringA((PCHAR)funcName, cch, TRUE), &fnAddr) ||
-        !IsUserPtr((PVOID)fnAddr))
-        return 0;
-
-    ULONG syscallId = 0;
-    __try
-    {
-        const UCHAR *p = (const UCHAR *)fnAddr;
-        for (ULONG i = 0; i + 8 <= 24; i++)
-        {
-            if (p[i] == 0x4C && p[i + 1] == 0x8B && p[i + 2] == 0xD1 && p[i + 3] == 0xB8)
-            {
-                syscallId = *(const ULONG *)&p[i + 4];
-                break;
-            }
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        syscallId = 0;
-    }
-    return syscallId;
-}
-
-static ULONG ExtractSetForegroundRoutineFromUser32(PVOID user32Base)
-{
-    if (!user32Base)
-        return 0;
-
-    ULONG_PTR fnAddr = 0;
-    if (!Utils::GetModuleExport((ULONG_PTR)user32Base,
-                                Utils::HashStringA("SetForegroundWindow", 19, TRUE), &fnAddr) ||
-        !IsUserPtr((PVOID)fnAddr))
-        return 0;
-
-    ULONG routine = 0;
-    __try
-    {
-        const UCHAR *p = (const UCHAR *)fnAddr;
-        for (ULONG i = 0; i + 5 <= 16; i++)
-        {
-            if (p[i] == 0xBA) // mov edx, imm32
-            {
-                routine = *(const ULONG *)&p[i + 1];
-                break;
-            }
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        routine = 0;
-    }
-    return routine;
-}
-
-static BOOLEAN TryExtractShadowWin32(_In_ PUCHAR pCode, _In_ ULONG scanLen, _In_ ULONG_PTR kBase, _In_ ULONG_PTR kEnd)
-{
-    for (ULONG i = 0; i + 14 <= scanLen; i++)
-    {
-        if ((i & 0xFFF) == 0 && (!MmIsAddressValid(pCode + i) || !MmIsAddressValid(pCode + i + 14)))
-        {
-            i |= 0xFFF;
-            continue;
-        }
-        if (pCode[i] == 0x4C && pCode[i + 1] == 0x8D && pCode[i + 2] == 0x15 &&
-            pCode[i + 7] == 0x4C && pCode[i + 8] == 0x8D && pCode[i + 9] == 0x1D)
-        {
-            LONG dispShadow = *(PLONG)(pCode + i + 10);
-            ULONG_PTR shadowAddr = (ULONG_PTR)(pCode + i + 14 + dispShadow);
-            // KeServiceDescriptorTableShadow[1] (+0x20) 为 win32k 系统调用表
-            if (shadowAddr >= kBase && shadowAddr + 0x40 <= kEnd && MmIsAddressValid((PVOID)(shadowAddr + 0x30)))
-            {
-                PULONG pTable = *(PULONG *)(shadowAddr + 0x20);
-                ULONG limit = *(PULONG)(shadowAddr + 0x30);
-                if (pTable && MmIsAddressValid(pTable) && limit > 100 && limit < 4096)
-                {
-                    s_pShadowWin32Table = pTable;
-                    s_ShadowWin32Limit = limit;
-                    DBG("[+] KeyboardInput: Located Shadow Win32 SSDT @ 0x%p (Limit=%lu)", (PVOID)pTable, limit);
-                    return TRUE;
-                }
-            }
-        }
-    }
-    return FALSE;
-}
-
-static BOOLEAN ResolveShadowWin32Ssdt(VOID)
-{
-    if (s_pShadowWin32Table && s_ShadowWin32Limit > 0)
-        return TRUE;
-
-    if (!g_pPersistentModuleListAnchor || !g_pPersistentModuleListAnchor->DllBase || g_pPersistentModuleListAnchor->SizeOfImage == 0)
-        return FALSE;
-
-    ULONG_PTR kBase = (ULONG_PTR)g_pPersistentModuleListAnchor->DllBase;
-    ULONG_PTR kEnd = kBase + (ULONG_PTR)g_pPersistentModuleListAnchor->SizeOfImage;
-
-    ULONG64 lstar = __readmsr(0xC0000082);
-    if (lstar >= kBase && lstar + 1536 <= kEnd && TryExtractShadowWin32((PUCHAR)lstar, 1536, kBase, kEnd))
-        return TRUE;
-
-    ULONG_PTR kTextStart = 0, kTextEnd = 0;
-    if (Utils::GetModuleTextSection(kBase, &kTextStart, &kTextEnd) && kTextEnd > kTextStart)
-        return TryExtractShadowWin32((PUCHAR)kTextStart, (ULONG)(kTextEnd - kTextStart), kBase, kEnd);
-
-    return FALSE;
-}
-
-static PVOID ResolveWin32uSyscall(_In_ ULONG syscallId)
-{
-    if (syscallId < 0x1000 || !ResolveShadowWin32Ssdt())
-        return NULL;
-    ULONG idx = syscallId - 0x1000;
-    if (idx >= s_ShadowWin32Limit || !MmIsAddressValid(&s_pShadowWin32Table[idx]))
-        return NULL;
-    LONG offset = (LONG)s_pShadowWin32Table[idx];
-    ULONG_PTR fnVa = (ULONG_PTR)s_pShadowWin32Table + (LONG_PTR)(offset >> 4);
-    if (!MmIsAddressValid((PVOID)fnVa))
-        return NULL;
-    return (PVOID)fnVa;
-}
-
-static PVOID ResolveWin32uProcByName(PCSTR funcName, PVOID *pCacheSlot)
-{
-    if (pCacheSlot && *pCacheSlot)
-        return *pCacheSlot;
-
-    PVOID win32uBase = FindUserModuleBaseByName(L"win32u.dll");
-    ULONG scId = ExtractWin32uSyscallFromUserExport(win32uBase, funcName);
-    if (scId == 0)
-        return NULL;
-
-    PVOID fn = ResolveWin32uSyscall(scId);
-    if (fn && pCacheSlot)
-        *pCacheSlot = fn;
-    return fn;
-}
-
-NTSTATUS KeyboardInput::SetWindowTopmost(_In_ const MK_SET_WINDOW_TOPMOST_REQ *pReq)
-{
-    if (!pReq || pReq->hWnd == 0)
-        return STATUS_INVALID_PARAMETER;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_LEVEL;
-    if ((pReq->Flags & (MK_WND_FLAG_TOPMOST | MK_WND_FLAG_NOTOPMOST | MK_WND_FLAG_FOREGROUND)) == 0)
-        return STATUS_INVALID_PARAMETER;
-
-    static PFN_PS_GET_CURRENT_THREAD_WIN32_THREAD s_pfnGetWin32Thread = NULL;
-    if (!s_pfnGetWin32Thread)
-    {
-        UNICODE_STRING uName;
-        RtlInitUnicodeString(&uName, L"PsGetCurrentThreadWin32Thread");
-        s_pfnGetWin32Thread = (PFN_PS_GET_CURRENT_THREAD_WIN32_THREAD)MmGetSystemRoutineAddress(&uName);
-    }
-    if (!s_pfnGetWin32Thread || s_pfnGetWin32Thread() == NULL)
-    {
-        DBG("[-] SetWindowTopmost: Calling thread is not a GUI Win32Thread");
-        return STATUS_INVALID_THREAD;
-    }
-
-    NTSTATUS status = STATUS_SUCCESS;
-    __try
-    {
-        BOOLEAN wantForeground = ((pReq->Flags & MK_WND_FLAG_FOREGROUND) != 0) ||
-                                 (((pReq->Flags & MK_WND_FLAG_TOPMOST) != 0) &&
-                                  ((pReq->Flags & MK_WND_FLAG_NOACTIVATE) == 0));
-
-        if (pReq->Flags & (MK_WND_FLAG_TOPMOST | MK_WND_FLAG_NOTOPMOST))
-        {
-            PFN_NT_USER_SET_WINDOW_POS pfnSetWindowPos = NULL;
-            if (pReq->SyscallSetWindowPos != 0)
-            {
-                pfnSetWindowPos = (PFN_NT_USER_SET_WINDOW_POS)ResolveWin32uSyscall(pReq->SyscallSetWindowPos);
-            }
-            else
-            {
-                if (!s_pfnCachedSetWindowPos)
-                {
-                    PVOID win32uBase = FindUserModuleBaseByName(L"win32u.dll");
-                    ULONG scId = ExtractWin32uSyscallFromUserExport(win32uBase, "NtUserSetWindowPos");
-                    if (scId != 0)
-                        s_pfnCachedSetWindowPos = (PFN_NT_USER_SET_WINDOW_POS)ResolveWin32uSyscall(scId);
-                }
-                pfnSetWindowPos = s_pfnCachedSetWindowPos;
-            }
-            if (!pfnSetWindowPos)
-                return STATUS_PROCEDURE_NOT_FOUND;
-
-            ULONG64 hInsertAfter = (pReq->Flags & MK_WND_FLAG_NOTOPMOST) ? (ULONG64)(LONG64)-2 : (ULONG64)(LONG64)-1;
-            // SWP_NOSIZE (0x0001) | SWP_NOMOVE (0x0002) | SWP_SHOWWINDOW (0x0040) [| SWP_NOACTIVATE (0x0010)]
-            ULONG uFlags = (pReq->Flags & MK_WND_FLAG_NOACTIVATE) ? 0x0053u : 0x0043u;
-            BOOLEAN ok = pfnSetWindowPos(pReq->hWnd, hInsertAfter, 0, 0, 0, 0, uFlags);
-            if (!ok)
-                status = STATUS_UNSUCCESSFUL;
-        }
-
-        if (NT_SUCCESS(status) && wantForeground)
-        {
-            PFN_NT_USER_CALL_HWND_LOCK pfnCallHwndLock = (pReq->SyscallCallHwndLock != 0)
-                ? (PFN_NT_USER_CALL_HWND_LOCK)ResolveWin32uSyscall(pReq->SyscallCallHwndLock)
-                : (PFN_NT_USER_CALL_HWND_LOCK)ResolveWin32uProcByName("NtUserCallHwndLock", (PVOID *)&s_pfnCachedCallHwndLock);
-            if (!pfnCallHwndLock)
-                return STATUS_PROCEDURE_NOT_FOUND;
-
-            ULONG routine = pReq->HwndLockRoutine;
-            if (routine == 0)
-            {
-                if (s_CachedHwndLockRoutine == 0)
-                {
-                    PVOID user32Base = FindUserModuleBaseByName(L"user32.dll");
-                    s_CachedHwndLockRoutine = ExtractSetForegroundRoutineFromUser32(user32Base);
-                }
-                routine = s_CachedHwndLockRoutine;
-            }
-            if (routine == 0)
-                return STATUS_PROCEDURE_NOT_FOUND;
-
-            // 若目标窗口处于最小化状态 (SW_SHOWMINIMIZED == 2)，先恢复显示
-            PFN_NT_USER_GET_WINDOW_PLACEMENT pfnGetPlacement = (PFN_NT_USER_GET_WINDOW_PLACEMENT)ResolveWin32uProcByName(
-                "NtUserGetWindowPlacement", (PVOID *)&s_pfnCachedGetWindowPlacement);
-            PFN_NT_USER_SHOW_WINDOW pfnShowWindow = (PFN_NT_USER_SHOW_WINDOW)ResolveWin32uProcByName(
-                "NtUserShowWindow", (PVOID *)&s_pfnCachedShowWindow);
-            if (pfnGetPlacement && pfnShowWindow && g_pGlobalUserVar &&
-                g_pGlobalUserVar->Func.ZwAllocateVirtualMemory && g_pGlobalUserVar->Func.ZwFreeVirtualMemory)
-            {
-                PVOID pUserPl = NULL;
-                SIZE_T plSize = 64;
-                if (NT_SUCCESS(g_pGlobalUserVar->Func.ZwAllocateVirtualMemory(
-                        ZwCurrentProcess(), &pUserPl, 0, &plSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) && pUserPl)
-                {
-                    RtlZeroMemory(pUserPl, 44);
-                    *(ULONG *)pUserPl = 44; // WINDOWPLACEMENT.length
-                    if (pfnGetPlacement(pReq->hWnd, pUserPl))
-                    {
-                        ULONG showCmd = *(ULONG *)((PUCHAR)pUserPl + 8);
-                        if (showCmd == 2) // SW_SHOWMINIMIZED
-                        {
-                            pfnShowWindow(pReq->hWnd, 9); // SW_RESTORE
-                        }
-                    }
-                    SIZE_T freeSize = 0;
-                    g_pGlobalUserVar->Func.ZwFreeVirtualMemory(ZwCurrentProcess(), &pUserPl, &freeSize, MEM_RELEASE);
-                }
-            }
-
-            // 通过 AttachThreadInput 临时绑定当前前台窗口线程队列，绕过 win32kfull 前台激活锁
-            PFN_NT_USER_GET_FOREGROUND_WINDOW pfnGetFgWnd = (PFN_NT_USER_GET_FOREGROUND_WINDOW)ResolveWin32uProcByName(
-                "NtUserGetForegroundWindow", (PVOID *)&s_pfnCachedGetForegroundWindow);
-            PFN_NT_USER_QUERY_WINDOW pfnQueryWnd = (PFN_NT_USER_QUERY_WINDOW)ResolveWin32uProcByName(
-                "NtUserQueryWindow", (PVOID *)&s_pfnCachedQueryWindow);
-            PFN_NT_USER_ATTACH_THREAD_INPUT pfnAttachInput = (PFN_NT_USER_ATTACH_THREAD_INPUT)ResolveWin32uProcByName(
-                "NtUserAttachThreadInput", (PVOID *)&s_pfnCachedAttachThreadInput);
-
-            ULONG curTid = HandleToULong(PsGetCurrentThreadId());
-            ULONG fgTid = 0;
-            BOOLEAN attached = FALSE;
-            if (pfnGetFgWnd && pfnQueryWnd && pfnAttachInput)
-            {
-                ULONG64 hFgWnd = pfnGetFgWnd();
-                if (hFgWnd != 0 && hFgWnd != pReq->hWnd)
-                {
-                    fgTid = (ULONG)pfnQueryWnd(hFgWnd, 2); // QUERY_WINDOW_UNIQUE_THREAD_ID
-                    if (fgTid != 0 && fgTid != curTid)
-                    {
-                        attached = pfnAttachInput(curTid, fgTid, TRUE);
-                    }
-                }
-            }
-
-            ULONG_PTR fgRes = pfnCallHwndLock(pReq->hWnd, routine);
-
-            if (attached && pfnAttachInput)
-            {
-                pfnAttachInput(curTid, fgTid, FALSE);
-            }
-
-            if (fgRes == 0 || (pfnGetFgWnd && pfnGetFgWnd() != pReq->hWnd))
-            {
-                DBG("[-] SetWindowTopmost: Foreground activation failed (hWnd=0x%llX, attached=%d, fgRes=%llu)",
-                    pReq->hWnd, attached, (ULONG64)fgRes);
-                status = STATUS_UNSUCCESSFUL;
-            }
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        status = GetExceptionCode();
-        DBG("[-] SetWindowTopmost: Exception 0x%08X", status);
-    }
-    return status;
+    EnsureInputAbortEventInit();
+    if (_InterlockedCompareExchange(&s_InputAbortInit, 1, 1) == 1 && g_pGlobalUserVar && g_pGlobalUserVar->Func.KeSetEvent)
+        g_pGlobalUserVar->Func.KeSetEvent(&s_InputAbortEvent, IO_NO_INCREMENT, FALSE);
 }
 
 NTSTATUS KeyboardInput::CloseDevice()
 {
-    RtlZeroMemory(s_KbdTargets, sizeof(s_KbdTargets));
+    AbortPendingWaits();
+    KbdZeroMem(s_KbdTargets, sizeof(s_KbdTargets));
     s_KbdTargetCount = 0;
-    RtlZeroMemory(s_MouTargets, sizeof(s_MouTargets));
+    KbdZeroMem(s_MouTargets, sizeof(s_MouTargets));
     s_MouTargetCount = 0;
     DBG("[+] KeyboardInput::CloseDevice: Cleared input target slots");
     return STATUS_SUCCESS;
