@@ -31,6 +31,9 @@ struct MK_LOADER_SHM_CTX
     uint32_t LaneCount;
     uint64_t Cookie;
     uint64_t BootId;
+    uint64_t SessionCryptKey;
+    uint64_t LastDriverChallenge;
+    ULONGLONG LastHeartbeatMs;
     MK_SHM_LANE_DESC Lanes[MK_SHM_LANE_COUNT];
     uint64_t LaneSeq[MK_SHM_LANE_COUNT];
 };
@@ -163,6 +166,25 @@ class ShmClient
         }
 
         const uint32_t pid = GetCurrentProcessId();
+        uint8_t effToken[16]{};
+        if (pBootConfigEx)
+        {
+            memcpy(effToken, pBootConfigEx->Base.SessionToken, 16);
+        }
+        else
+        {
+            const uint64_t k1 = 0x8899AABBCCDDEEFFULL;
+            const uint64_t k2 = ~k1;
+            memcpy(&effToken[0], &k1, 8);
+            memcpy(&effToken[8], &k2, 8);
+        }
+        uint64_t sessKey = SipHash24(g_SipHashKey, effToken, sizeof(effToken));
+        if (sessKey == 0)
+            sessKey = 0x517CC1B727220A95ULL;
+        ctx->SessionCryptKey = sessKey;
+        ctx->LastDriverChallenge = 0;
+        ctx->LastHeartbeatMs = 0;
+
         const uint32_t devToken = CalcCurrentDynamicToken(pid, pBootConfigEx);
 
         if (ctx->CtrlMutex)
@@ -191,6 +213,7 @@ class ShmClient
         SetEvent(ctx->CtrlReqEvent);
 
         const bool ackOk = WaitMailboxAck(mb, ctx->CtrlAckEvent, nextSeq, 5000);
+        SecureZeroMemory(const_cast<DRV_USER_PAYLOAD_ANCHOR *>(&g_UserAnchor), sizeof(g_UserAnchor));
         const int32_t st = ackOk ? mb->Status : -1;
         const uint64_t outCookie = ackOk ? mb->OutCookie : 0;
         const uint32_t outLanes = ackOk ? mb->OutLaneCount : 0;
@@ -217,6 +240,12 @@ class ShmClient
             ctx->LaneSeq[l] = 0;
         }
         ctx->Active = true;
+        if (!AuthHeartbeat(ctx))
+        {
+            LOG_ERR("[SHM] Initial AuthHeartbeat failed (ENABLE_AUTH check rejected session).");
+            Close(ctx);
+            return false;
+        }
         return true;
     }
 
@@ -302,6 +331,9 @@ class ShmClient
 
         ctx->Cookie = 0;
         ctx->BootId = 0;
+        ctx->SessionCryptKey = 0;
+        ctx->LastDriverChallenge = 0;
+        ctx->LastHeartbeatMs = 0;
         ctx->LaneCount = 0;
 
         if (ctx->Base)
@@ -317,6 +349,14 @@ class ShmClient
     {
         if (!IsChannelAlive(ctx) || laneIdx >= ctx->LaneCount || !req || !ctx->WakeEvents[laneIdx])
             return false;
+
+        if (req->Op != MK_SHM_OP_AUTH_HEARTBEAT && req->Op != MK_SHM_OP_NOP &&
+            req->Op != MK_SHM_OP_CLOSE_INPUT_DEVICE && ctx->LastHeartbeatMs != 0 &&
+            (GetTickCount64() - ctx->LastHeartbeatMs) >= 25000ULL)
+        {
+            if (!AuthHeartbeat(ctx))
+                return false;
+        }
 
         auto *hdr = reinterpret_cast<const MK_SHM_GLOBAL_HEADER *>(ctx->Base);
         auto *ctrl = reinterpret_cast<MK_SHM_LANE_CTRL *>(ctx->Base + ctx->Lanes[laneIdx].LaneOffset);
@@ -380,7 +420,11 @@ class ShmClient
                 if (*reinterpret_cast<const volatile uint32_t *>(&ctrl->WorkerState) == MK_SHM_WORKER_SLEEPING)
                     SetEvent(ctx->WakeEvents[laneIdx]);
 
-                WaitForSingleObject(ctx->DoneEvents[laneIdx], 20);
+                const bool isApcOp = (req->Op == MK_SHM_OP_SET_WINDOW_TOPMOST);
+                if (isApcOp)
+                    WaitForSingleObjectEx(ctx->DoneEvents[laneIdx], 5, TRUE);
+                else
+                    WaitForSingleObject(ctx->DoneEvents[laneIdx], 20);
                 if (static_cast<int32_t>(GetTickCount() - deadline) >= 0)
                     break;
             }
@@ -407,18 +451,34 @@ class ShmClient
 
     static bool AuthHeartbeat(MK_LOADER_SHM_CTX *ctx)
     {
+        if (!ctx || !ctx->Active)
+            return false;
+        const uint32_t pid = GetCurrentProcessId();
+        const bool isInitial = (ctx->LastDriverChallenge == 0);
+        const uint64_t clientCh =
+            __rdtsc() ^ (static_cast<uint64_t>(GetTickCount64()) << 13) ^ (static_cast<uint64_t>(pid) << 33) ^ 0xA55AA55A5AA55AA5ULL;
+        const uint64_t clientRsp =
+            isInitial ? 0ULL : ComputeRoleResponse(ctx->SessionCryptKey, ctx->LastDriverChallenge, pid, 0x21443243U);
+
         MK_SHM_LANE_REQ req{};
         req.Op = MK_SHM_OP_AUTH_HEARTBEAT;
         req.Flags = MK_SHM_FLAG_NEED_DONE_EVT;
-        req.Pid = GetCurrentProcessId();
+        req.Pid = pid;
         MK_SHM_AUTH_HEARTBEAT_REQ hb{};
-        hb.ClientChallenge = __rdtsc() ^ (static_cast<uint64_t>(GetCurrentProcessId()) << 17) ^ 0xA5A55A5A12345678ULL;
-        if (hb.ClientChallenge == 0)
-            hb.ClientChallenge = 1;
-        hb.ClientResponse = 0;
+        hb.ClientChallenge = clientCh ? clientCh : 1ULL;
+        hb.ClientResponse = clientRsp;
         memcpy(req.Inline, &hb, sizeof(hb));
+
         MK_SHM_LANE_RSP rsp{};
-        return Commit(ctx, 2u, &req, &rsp);
+        if (!Commit(ctx, 2u, &req, &rsp) || rsp.Val0 == 0)
+            return false;
+        const uint64_t expectedDrvRsp =
+            ComputeRoleResponse(ctx->SessionCryptKey, hb.ClientChallenge, pid, 0x21433244U);
+        if (rsp.Val1 != expectedDrvRsp)
+            return false;
+        ctx->LastDriverChallenge = rsp.Val0;
+        ctx->LastHeartbeatMs = GetTickCount64();
+        return true;
     }
 
     static bool QueryCr3(MK_LOADER_SHM_CTX *ctx, uint64_t pid, uint64_t *outCr3, uint64_t *outBase)
@@ -564,6 +624,76 @@ class ShmClient
         return Commit(ctx, 2u, &req, nullptr);
     }
 
+    static bool SetWindowTopmost(MK_LOADER_SHM_CTX *ctx, HWND targetHwnd, uint32_t flags,
+                                 int32_t *outNtStatus = nullptr)
+    {
+        if (outNtStatus)
+            *outNtStatus = static_cast<int32_t>(0xC00000A3u);
+        if (!ctx || !ctx->Active || !targetHwnd || !IsWindow(targetHwnd))
+            return false;
+
+        IsGUIThread(TRUE);
+        static uint32_t s_scSetWindowPos = 0;
+        static uint32_t s_scCallHwndLock = 0;
+        static uint32_t s_hwndLockRoutine = 0;
+        if (s_scSetWindowPos == 0)
+        {
+            auto extractSyscall = [](const uint8_t *fn) -> uint32_t {
+                if (!fn)
+                    return 0;
+                for (int i = 0; i <= 8; i++)
+                {
+                    if (fn[i] == 0x4C && fn[i + 1] == 0x8B && fn[i + 2] == 0xD1 && fn[i + 3] == 0xB8)
+                        return *reinterpret_cast<const uint32_t *>(fn + i + 4);
+                }
+                return 0;
+            };
+            if (HMODULE hWin32u = LoadLibraryW(L"win32u.dll"))
+            {
+                s_scSetWindowPos = extractSyscall(reinterpret_cast<const uint8_t *>(GetProcAddress(hWin32u, "NtUserSetWindowPos")));
+                s_scCallHwndLock = extractSyscall(reinterpret_cast<const uint8_t *>(GetProcAddress(hWin32u, "NtUserCallHwndLock")));
+            }
+            if (HMODULE hUser32 = LoadLibraryW(L"user32.dll"))
+            {
+                const uint8_t *fn = reinterpret_cast<const uint8_t *>(GetProcAddress(hUser32, "SetForegroundWindow"));
+                if (fn)
+                {
+                    for (int i = 0; i <= 42; i++)
+                    {
+                        if (fn[i] == 0xBA)
+                        {
+                            uint32_t val = *reinterpret_cast<const uint32_t *>(fn + i + 1);
+                            if (val > 0 && val < 0x400)
+                            {
+                                s_hwndLockRoutine = val;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        MK_SET_WINDOW_TOPMOST_REQ treq{};
+        treq.hWnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(targetHwnd));
+        treq.Flags = flags;
+        treq.CallerTid = GetCurrentThreadId();
+        treq.SyscallSetWindowPos = s_scSetWindowPos;
+        treq.SyscallCallHwndLock = ((flags & MK_WND_FLAG_FOREGROUND) && s_hwndLockRoutine != 0) ? s_scCallHwndLock : 0u;
+        treq.HwndLockRoutine = s_hwndLockRoutine;
+
+        MK_SHM_LANE_REQ req{};
+        req.Op = MK_SHM_OP_SET_WINDOW_TOPMOST;
+        req.Flags = MK_SHM_FLAG_NEED_DONE_EVT;
+        memcpy(req.Inline, &treq, sizeof(treq));
+
+        MK_SHM_LANE_RSP rsp{};
+        const bool ok = Commit(ctx, 2u, &req, &rsp, nullptr, 5000u);
+        if (outNtStatus)
+            *outNtStatus = rsp.Status;
+        return ok;
+    }
+
     static void QueryStats(const MK_LOADER_SHM_CTX *ctx, uint64_t *opsDone, uint64_t *itemsDone,
                            uint64_t *l1Hits, uint64_t *l2Hits, uint64_t *walks)
     {
@@ -583,6 +713,25 @@ class ShmClient
     }
 
   private:
+    static inline uint64_t ComputeRoleResponse(uint64_t sessionCryptKey, uint64_t challenge, uint32_t pid, uint32_t tag32)
+    {
+        uint8_t key16[16]{};
+        const uint64_t k0 = sessionCryptKey;
+        const uint64_t k1 = sessionCryptKey ^ 0x9E3779B97F4A7C15ULL;
+        for (int i = 0; i < 8; i++)
+        {
+            key16[i] = static_cast<uint8_t>((k0 >> (i * 8)) & 0xFFU) ^ g_SipHashKey[i];
+            key16[8 + i] = static_cast<uint8_t>((k1 >> (i * 8)) & 0xFFU) ^ g_SipHashKey[8 + i];
+        }
+        uint8_t msg[16]{};
+        memcpy(msg, &challenge, 8);
+        memcpy(msg + 8, &tag32, 4);
+        memcpy(msg + 12, &pid, 4);
+        uint64_t res = SipHash24(key16, msg, sizeof(msg));
+        SecureZeroMemory(key16, sizeof(key16));
+        return res;
+    }
+
     static bool WaitMailboxAck(const MK_SHM_CTRL_MAILBOX *mb, HANDLE hAckEvt, uint64_t seq, uint32_t timeoutMs)
     {
         const DWORD deadline = GetTickCount() + timeoutMs;

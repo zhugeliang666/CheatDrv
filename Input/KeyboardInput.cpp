@@ -579,6 +579,385 @@ NTSTATUS KeyboardInput::SendMouse(_In_ const MK_MOUSE_INPUT_REQ *pReq)
                              pReq->LastX, pReq->LastY, pReq->ExtraInformation);
 }
 
+typedef BOOLEAN(NTAPI *PFN_NT_USER_SET_WINDOW_POS)(
+    _In_ ULONG64 hWnd,
+    _In_ ULONG64 hWndInsertAfter,
+    _In_ int X,
+    _In_ int Y,
+    _In_ int cx,
+    _In_ int cy,
+    _In_ ULONG uFlags);
+typedef ULONG_PTR(NTAPI *PFN_NT_USER_CALL_HWND_LOCK)(
+    _In_ ULONG64 hWnd,
+    _In_ ULONG dwRoutine);
+typedef ULONG64(NTAPI *PFN_NT_USER_GET_FOREGROUND_WINDOW)(VOID);
+typedef ULONG_PTR(NTAPI *PFN_NT_USER_QUERY_WINDOW)(
+    _In_ ULONG64 hWnd,
+    _In_ ULONG Index);
+typedef BOOLEAN(NTAPI *PFN_NT_USER_ATTACH_THREAD_INPUT)(
+    _In_ ULONG idAttach,
+    _In_ ULONG idAttachTo,
+    _In_ BOOLEAN fAttach);
+typedef BOOLEAN(NTAPI *PFN_NT_USER_GET_WINDOW_PLACEMENT)(
+    _In_ ULONG64 hWnd,
+    _Inout_ PVOID lpwndpl);
+typedef BOOLEAN(NTAPI *PFN_NT_USER_SHOW_WINDOW)(
+    _In_ ULONG64 hWnd,
+    _In_ LONG nCmdShow);
+
+static PULONG s_pShadowWin32Table = NULL;
+static ULONG s_ShadowWin32Limit = 0;
+
+static PFN_NT_USER_SET_WINDOW_POS s_pfnCachedSetWindowPos = NULL;
+static PFN_NT_USER_CALL_HWND_LOCK s_pfnCachedCallHwndLock = NULL;
+static PFN_NT_USER_GET_FOREGROUND_WINDOW s_pfnCachedGetForegroundWindow = NULL;
+static PFN_NT_USER_QUERY_WINDOW s_pfnCachedQueryWindow = NULL;
+static PFN_NT_USER_ATTACH_THREAD_INPUT s_pfnCachedAttachThreadInput = NULL;
+static PFN_NT_USER_GET_WINDOW_PLACEMENT s_pfnCachedGetWindowPlacement = NULL;
+static PFN_NT_USER_SHOW_WINDOW s_pfnCachedShowWindow = NULL;
+static ULONG s_CachedHwndLockRoutine = 0;
+
+static __forceinline BOOLEAN KbdIsUserPtr(const VOID *p)
+{
+    ULONG_PTR v = (ULONG_PTR)p;
+    return v >= 0x10000ULL && v < 0x00007FFFFFFF0000ULL;
+}
+
+static PVOID FindUserModuleBaseByName(PCWSTR targetName)
+{
+    MACHENIKE_KERNEL_INTERFACE *UserVar = g_pGlobalUserVar;
+    if (!UserVar || !UserVar->Func.PsGetProcessPeb || !UserVar->Func.IoGetCurrentProcess)
+        return NULL;
+
+    PEPROCESS pProc = UserVar->Func.IoGetCurrentProcess();
+    if (!pProc)
+        return NULL;
+
+    PUCHAR pPeb = (PUCHAR)UserVar->Func.PsGetProcessPeb(pProc);
+    if (!KbdIsUserPtr(pPeb))
+        return NULL;
+
+    PVOID result = NULL;
+    __try
+    {
+        PUCHAR pLdr = *(PUCHAR *)(pPeb + 0x18);
+        if (!KbdIsUserPtr(pLdr))
+            return NULL;
+
+        PLIST_ENTRY pHead = (PLIST_ENTRY)(pLdr + 0x10);
+        PLIST_ENTRY pCur = pHead->Flink;
+        for (ULONG count = 0; count < 256 && KbdIsUserPtr(pCur) && pCur != pHead; count++)
+        {
+            PUCHAR pEntry = (PUCHAR)pCur;
+            PVOID dllBase = *(PVOID *)(pEntry + 0x30);
+            USHORT nameLen = *(USHORT *)(pEntry + 0x58);
+            PWSTR nameBuf = *(PWSTR *)(pEntry + 0x60);
+
+            if (dllBase && KbdIsUserPtr(dllBase) && nameLen > 0 && KbdIsUserPtr(nameBuf))
+            {
+                ULONG cch = nameLen / sizeof(WCHAR);
+                if (ContainsSubstrCaseless(nameBuf, cch, targetName))
+                {
+                    result = dllBase;
+                    break;
+                }
+            }
+            pCur = pCur->Flink;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        result = NULL;
+    }
+    return result;
+}
+
+static ULONG ExtractWin32uSyscallFromUserExport(PVOID win32uBase, PCSTR funcName)
+{
+    if (!win32uBase || !funcName)
+        return 0;
+
+    ULONG cch = 0;
+    while (funcName[cch] != '\0')
+        cch++;
+
+    ULONG_PTR fnAddr = 0;
+    if (!Utils::GetModuleExport((ULONG_PTR)win32uBase, Utils::HashStringA((PCHAR)funcName, cch, TRUE), &fnAddr) ||
+        !KbdIsUserPtr((PVOID)fnAddr))
+        return 0;
+
+    ULONG syscallId = 0;
+    __try
+    {
+        const UCHAR *p = (const UCHAR *)fnAddr;
+        for (ULONG i = 0; i + 8 <= 24; i++)
+        {
+            if (p[i] == 0x4C && p[i + 1] == 0x8B && p[i + 2] == 0xD1 && p[i + 3] == 0xB8)
+            {
+                syscallId = *(const ULONG *)&p[i + 4];
+                break;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        syscallId = 0;
+    }
+    return syscallId;
+}
+
+static ULONG ExtractSetForegroundRoutineFromUser32(PVOID user32Base)
+{
+    if (!user32Base)
+        return 0;
+
+    ULONG_PTR fnAddr = 0;
+    if (!Utils::GetModuleExport((ULONG_PTR)user32Base,
+                                Utils::HashStringA((PCHAR)"SetForegroundWindow", 19, TRUE), &fnAddr) ||
+        !KbdIsUserPtr((PVOID)fnAddr))
+        return 0;
+
+    ULONG routine = 0;
+    __try
+    {
+        const UCHAR *p = (const UCHAR *)fnAddr;
+        for (ULONG i = 0; i + 5 <= 16; i++)
+        {
+            if (p[i] == 0xBA)
+            {
+                routine = *(const ULONG *)&p[i + 1];
+                break;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        routine = 0;
+    }
+    return routine;
+}
+
+static BOOLEAN TryExtractShadowWin32(_In_ PUCHAR pCode, _In_ ULONG scanLen, _In_ ULONG_PTR kBase, _In_ ULONG_PTR kEnd)
+{
+    for (ULONG i = 0; i + 14 <= scanLen; i++)
+    {
+        if ((i & 0xFFF) == 0 && (!KbdIsValidPtr(pCode + i) || !KbdIsValidPtr(pCode + i + 14)))
+        {
+            i |= 0xFFF;
+            continue;
+        }
+        if (pCode[i] == 0x4C && pCode[i + 1] == 0x8D && pCode[i + 2] == 0x15 &&
+            pCode[i + 7] == 0x4C && pCode[i + 8] == 0x8D && pCode[i + 9] == 0x1D)
+        {
+            LONG dispShadow = *(PLONG)(pCode + i + 10);
+            ULONG_PTR shadowAddr = (ULONG_PTR)(pCode + i + 14 + dispShadow);
+            if (shadowAddr >= kBase && shadowAddr + 0x40 <= kEnd && KbdIsValidPtr((PVOID)(shadowAddr + 0x30)))
+            {
+                PULONG pTable = *(PULONG *)(shadowAddr + 0x20);
+                ULONG limit = *(PULONG)(shadowAddr + 0x30);
+                if (pTable && KbdIsValidPtr(pTable) && limit > 100 && limit < 4096)
+                {
+                    s_pShadowWin32Table = pTable;
+                    s_ShadowWin32Limit = limit;
+                    DBG("[+] KeyboardInput: Located Shadow Win32 SSDT @ 0x%p (Limit=%lu)", (PVOID)pTable, limit);
+                    return TRUE;
+                }
+            }
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN ResolveShadowWin32Ssdt(VOID)
+{
+    if (s_pShadowWin32Table && s_ShadowWin32Limit > 0)
+        return TRUE;
+
+    if (!g_pPersistentModuleListAnchor || !g_pPersistentModuleListAnchor->DllBase || g_pPersistentModuleListAnchor->SizeOfImage == 0)
+        return FALSE;
+
+    ULONG_PTR kBase = (ULONG_PTR)g_pPersistentModuleListAnchor->DllBase;
+    ULONG_PTR kEnd = kBase + (ULONG_PTR)g_pPersistentModuleListAnchor->SizeOfImage;
+
+    ULONG64 lstar = __readmsr(0xC0000082);
+    if (lstar >= kBase && lstar + 1536 <= kEnd && TryExtractShadowWin32((PUCHAR)lstar, 1536, kBase, kEnd))
+        return TRUE;
+
+    ULONG_PTR kTextStart = 0, kTextEnd = 0;
+    if (Utils::GetModuleTextSection(kBase, &kTextStart, &kTextEnd) && kTextEnd > kTextStart)
+        return TryExtractShadowWin32((PUCHAR)kTextStart, (ULONG)(kTextEnd - kTextStart), kBase, kEnd);
+
+    return FALSE;
+}
+
+static PVOID ResolveWin32uSyscall(_In_ ULONG syscallId)
+{
+    if (syscallId < 0x1000 || !ResolveShadowWin32Ssdt())
+        return NULL;
+    ULONG idx = syscallId - 0x1000;
+    if (idx >= s_ShadowWin32Limit || !KbdIsValidPtr(&s_pShadowWin32Table[idx]))
+        return NULL;
+    LONG offset = (LONG)s_pShadowWin32Table[idx];
+    ULONG_PTR fnVa = (ULONG_PTR)s_pShadowWin32Table + (LONG_PTR)(offset >> 4);
+    if (!KbdIsValidPtr((PVOID)fnVa))
+        return NULL;
+    return (PVOID)fnVa;
+}
+
+static PVOID ResolveWin32uProcByName(PCSTR funcName, PVOID *pCacheSlot)
+{
+    if (pCacheSlot && *pCacheSlot)
+        return *pCacheSlot;
+
+    PVOID win32uBase = FindUserModuleBaseByName(MK_OBF_WSTR(L"win32u.dll"));
+    ULONG scId = ExtractWin32uSyscallFromUserExport(win32uBase, funcName);
+    if (scId == 0)
+        return NULL;
+
+    PVOID fn = ResolveWin32uSyscall(scId);
+    if (fn && pCacheSlot)
+        *pCacheSlot = fn;
+    return fn;
+}
+
+NTSTATUS KeyboardInput::SetWindowTopmost(_In_ const MK_SET_WINDOW_TOPMOST_REQ *pReq)
+{
+    MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
+    if (!pReq || pReq->hWnd == 0)
+        return STATUS_INVALID_PARAMETER;
+    if (KbdGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_LEVEL;
+    if ((pReq->Flags & (MK_WND_FLAG_TOPMOST | MK_WND_FLAG_NOTOPMOST | MK_WND_FLAG_FOREGROUND)) == 0)
+        return STATUS_INVALID_PARAMETER;
+    if (!uv || !uv->Func.PsGetCurrentThreadWin32Thread || uv->Func.PsGetCurrentThreadWin32Thread() == NULL)
+    {
+        DBG("[-] SetWindowTopmost: Calling thread is not a GUI Win32Thread");
+        return STATUS_INVALID_THREAD;
+    }
+
+    NTSTATUS status = STATUS_SUCCESS;
+    __try
+    {
+        BOOLEAN wantForeground = ((pReq->Flags & MK_WND_FLAG_FOREGROUND) != 0) ||
+                                 (((pReq->Flags & MK_WND_FLAG_TOPMOST) != 0) &&
+                                  ((pReq->Flags & MK_WND_FLAG_NOACTIVATE) == 0));
+
+        if (pReq->Flags & (MK_WND_FLAG_TOPMOST | MK_WND_FLAG_NOTOPMOST))
+        {
+            PFN_NT_USER_SET_WINDOW_POS pfnSetWindowPos = NULL;
+            if (pReq->SyscallSetWindowPos != 0)
+            {
+                pfnSetWindowPos = (PFN_NT_USER_SET_WINDOW_POS)ResolveWin32uSyscall(pReq->SyscallSetWindowPos);
+            }
+            else
+            {
+                if (!s_pfnCachedSetWindowPos)
+                {
+                    PVOID win32uBase = FindUserModuleBaseByName(MK_OBF_WSTR(L"win32u.dll"));
+                    ULONG scId = ExtractWin32uSyscallFromUserExport(win32uBase, "NtUserSetWindowPos");
+                    if (scId != 0)
+                        s_pfnCachedSetWindowPos = (PFN_NT_USER_SET_WINDOW_POS)ResolveWin32uSyscall(scId);
+                }
+                pfnSetWindowPos = s_pfnCachedSetWindowPos;
+            }
+            if (!pfnSetWindowPos)
+                return STATUS_PROCEDURE_NOT_FOUND;
+
+            ULONG64 hInsertAfter = (pReq->Flags & MK_WND_FLAG_NOTOPMOST) ? (ULONG64)(LONG64)-2 : (ULONG64)(LONG64)-1;
+            ULONG uFlags = (pReq->Flags & MK_WND_FLAG_NOACTIVATE) ? 0x0053u : 0x0043u;
+            BOOLEAN ok = pfnSetWindowPos(pReq->hWnd, hInsertAfter, 0, 0, 0, 0, uFlags);
+            if (!ok)
+                status = STATUS_UNSUCCESSFUL;
+        }
+
+        if (NT_SUCCESS(status) && wantForeground)
+        {
+            PFN_NT_USER_CALL_HWND_LOCK pfnCallHwndLock = (pReq->SyscallCallHwndLock != 0)
+                ? (PFN_NT_USER_CALL_HWND_LOCK)ResolveWin32uSyscall(pReq->SyscallCallHwndLock)
+                : (PFN_NT_USER_CALL_HWND_LOCK)ResolveWin32uProcByName("NtUserCallHwndLock", (PVOID *)&s_pfnCachedCallHwndLock);
+            if (!pfnCallHwndLock)
+                return STATUS_PROCEDURE_NOT_FOUND;
+
+            ULONG routine = pReq->HwndLockRoutine;
+            if (routine == 0)
+            {
+                if (s_CachedHwndLockRoutine == 0)
+                {
+                    PVOID user32Base = FindUserModuleBaseByName(MK_OBF_WSTR(L"user32.dll"));
+                    s_CachedHwndLockRoutine = ExtractSetForegroundRoutineFromUser32(user32Base);
+                }
+                routine = s_CachedHwndLockRoutine;
+            }
+            if (routine == 0)
+                return STATUS_PROCEDURE_NOT_FOUND;
+
+            PFN_NT_USER_GET_WINDOW_PLACEMENT pfnGetPlacement = (PFN_NT_USER_GET_WINDOW_PLACEMENT)ResolveWin32uProcByName(
+                "NtUserGetWindowPlacement", (PVOID *)&s_pfnCachedGetWindowPlacement);
+            PFN_NT_USER_SHOW_WINDOW pfnShowWindow = (PFN_NT_USER_SHOW_WINDOW)ResolveWin32uProcByName(
+                "NtUserShowWindow", (PVOID *)&s_pfnCachedShowWindow);
+            if (pfnGetPlacement && pfnShowWindow &&
+                uv->Func.ZwAllocateVirtualMemory && uv->Func.ZwFreeVirtualMemory)
+            {
+                PVOID pUserPl = NULL;
+                SIZE_T plSize = 64;
+                if (NT_SUCCESS(uv->Func.ZwAllocateVirtualMemory(
+                        ZwCurrentProcess(), &pUserPl, 0, &plSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) && pUserPl)
+                {
+                    KbdZeroMem(pUserPl, 44);
+                    *(ULONG *)pUserPl = 44;
+                    if (pfnGetPlacement(pReq->hWnd, pUserPl))
+                    {
+                        ULONG showCmd = *(ULONG *)((PUCHAR)pUserPl + 8);
+                        if (showCmd == 2) // SW_SHOWMINIMIZED
+                            pfnShowWindow(pReq->hWnd, 9); // SW_RESTORE
+                    }
+                    SIZE_T freeSize = 0;
+                    uv->Func.ZwFreeVirtualMemory(ZwCurrentProcess(), &pUserPl, &freeSize, MEM_RELEASE);
+                }
+            }
+
+            PFN_NT_USER_GET_FOREGROUND_WINDOW pfnGetFgWnd = (PFN_NT_USER_GET_FOREGROUND_WINDOW)ResolveWin32uProcByName(
+                "NtUserGetForegroundWindow", (PVOID *)&s_pfnCachedGetForegroundWindow);
+            PFN_NT_USER_QUERY_WINDOW pfnQueryWnd = (PFN_NT_USER_QUERY_WINDOW)ResolveWin32uProcByName(
+                "NtUserQueryWindow", (PVOID *)&s_pfnCachedQueryWindow);
+            PFN_NT_USER_ATTACH_THREAD_INPUT pfnAttachInput = (PFN_NT_USER_ATTACH_THREAD_INPUT)ResolveWin32uProcByName(
+                "NtUserAttachThreadInput", (PVOID *)&s_pfnCachedAttachThreadInput);
+
+            ULONG curTid = uv->Func.PsGetCurrentThreadId ? HandleToULong(uv->Func.PsGetCurrentThreadId()) : pReq->CallerTid;
+            ULONG fgTid = 0;
+            BOOLEAN attached = FALSE;
+            if (pfnGetFgWnd && pfnQueryWnd && pfnAttachInput && curTid != 0)
+            {
+                ULONG64 hFgWnd = pfnGetFgWnd();
+                if (hFgWnd != 0 && hFgWnd != pReq->hWnd)
+                {
+                    fgTid = (ULONG)pfnQueryWnd(hFgWnd, 2);
+                    if (fgTid != 0 && fgTid != curTid)
+                        attached = pfnAttachInput(curTid, fgTid, TRUE);
+                }
+            }
+
+            ULONG_PTR fgRes = pfnCallHwndLock(pReq->hWnd, routine);
+
+            if (attached && pfnAttachInput)
+                pfnAttachInput(curTid, fgTid, FALSE);
+
+            if (fgRes == 0 || (pfnGetFgWnd && pfnGetFgWnd() != pReq->hWnd))
+            {
+                DBG("[-] SetWindowTopmost: Foreground activation failed (hWnd=0x%llX, attached=%d, fgRes=%llu)",
+                    pReq->hWnd, attached, (ULONG64)fgRes);
+                status = STATUS_UNSUCCESSFUL;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        status = GetExceptionCode();
+        DBG("[-] SetWindowTopmost: Exception 0x%08X", status);
+    }
+    return status;
+}
+
 VOID KeyboardInput::AbortPendingWaits()
 {
     EnsureInputAbortEventInit();

@@ -79,7 +79,14 @@ enum MK_SHM_OP
     MK_SHM_OP_EXEC_VM           = 9,
     MK_SHM_OP_AUTH_HEARTBEAT    = 10,
     MK_SHM_OP_CLOSE_INPUT_DEVICE = 11,
+    MK_SHM_OP_SET_WINDOW_TOPMOST = 12,
 };
+
+// 窗口置顶/激活控制标志
+#define MK_WND_FLAG_TOPMOST    0x0001U
+#define MK_WND_FLAG_NOTOPMOST  0x0002U
+#define MK_WND_FLAG_FOREGROUND 0x0004U
+#define MK_WND_FLAG_NOACTIVATE 0x0008U
 
 #pragma pack(push, 8)
 
@@ -237,6 +244,18 @@ typedef struct _MK_SHM_AUTH_HEARTBEAT_REQ
     MK_U64 ClientResponse;
 } MK_SHM_AUTH_HEARTBEAT_REQ;
 
+// 驱动级窗口置顶与前台激活请求 (放入 Req.Inline[64]，由 CallerTid 的内核态 Normal APC 执行 win32k)
+typedef struct _MK_SET_WINDOW_TOPMOST_REQ
+{
+    MK_U64 hWnd;                // 目标窗口句柄
+    MK_U32 Flags;               // MK_WND_FLAG_*
+    MK_U32 CallerTid;           // 调用方 R3 GUI 线程 TID
+    MK_U32 SyscallSetWindowPos; // win32u!NtUserSetWindowPos 系统调用号
+    MK_U32 SyscallCallHwndLock; // win32u!NtUserCallHwndLock 系统调用号
+    MK_U32 HwndLockRoutine;     // user32!SetForegroundWindow 传入的 edx 子功能号
+    MK_U32 Reserved;
+} MK_SET_WINDOW_TOPMOST_REQ, *PMK_SET_WINDOW_TOPMOST_REQ;
+
 #pragma pack(pop)
 
 #ifdef __cplusplus
@@ -245,5 +264,6 @@ static_assert(sizeof(MK_SHM_LANE_CTRL) <= MK_SHM_PAGE_SIZE, "MK_SHM_LANE_CTRL ex
 static_assert(sizeof(MK_SHM_GLOBAL_HEADER) <= MK_SHM_PAGE_SIZE, "MK_SHM_GLOBAL_HEADER exceeds 4KB page");
 static_assert(sizeof(MK_SHM_WALK_LIST_DESC) <= 64, "MK_SHM_WALK_LIST_DESC exceeds Inline[64]");
 static_assert(sizeof(MK_SHM_AUTH_HEARTBEAT_REQ) <= 64, "MK_SHM_AUTH_HEARTBEAT_REQ exceeds Inline[64]");
+static_assert(sizeof(MK_SET_WINDOW_TOPMOST_REQ) <= 64, "MK_SET_WINDOW_TOPMOST_REQ exceeds Inline[64]");
 static_assert(sizeof(MK_SHM_CHAIN_ITEM) == 32, "MK_SHM_CHAIN_ITEM ABI size drift");
 #endif

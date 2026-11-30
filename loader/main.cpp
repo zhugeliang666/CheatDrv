@@ -28,6 +28,29 @@
 #define DEFAULT_TEST_SESSION_TOKEN 0x8899AABBCCDDEEFFULL
 #endif
 
+static char g_TestCardKey[64] = {};
+
+static void FillTestBootConfig(DRV_BOOT_CONFIG_EX &cfgEx)
+{
+    memset(&cfgEx, 0, sizeof(cfgEx));
+    cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
+    cfgEx.Base.TransportMode = 0;
+    cfgEx.Base.Port = 0;
+    uint64_t k1 = DEFAULT_TEST_SESSION_TOKEN;
+    uint64_t k2 = ~DEFAULT_TEST_SESSION_TOKEN;
+    if (g_TestCardKey[0] != '\0')
+    {
+        size_t len = strlen(g_TestCardKey);
+        k1 = SipHash24(g_SipHashKey, reinterpret_cast<const uint8_t *>(g_TestCardKey), len);
+        if (k1 == 0)
+            k1 = DEFAULT_TEST_SESSION_TOKEN;
+        k2 = ~k1;
+        strcpy_s(cfgEx.CardKey, sizeof(cfgEx.CardKey), g_TestCardKey);
+    }
+    memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
+    memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
+}
+
 // Final integration profile: the VT runtime must pass its backend-aware
 // validation before the embedded Machenike image is started.
 #ifndef VT_STAGE12_SKIP_MACHENIKE
@@ -122,68 +145,12 @@ typedef struct _MK_KEY_INPUT_REQ
 static_assert(sizeof(MK_KEY_INPUT_REQ) == 16, "MK_KEY_INPUT_REQ ABI mismatch");
 #endif
 
+#ifndef MK_WND_FLAG_TOPMOST
 static constexpr ULONG MK_WND_FLAG_TOPMOST    = 0x0001;
 static constexpr ULONG MK_WND_FLAG_NOTOPMOST  = 0x0002;
 static constexpr ULONG MK_WND_FLAG_FOREGROUND = 0x0004;
 static constexpr ULONG MK_WND_FLAG_NOACTIVATE = 0x0008;
-
-static bool ApplyWindowTopmostR3(MK_LOADER_SHM_CTX *shmCtx, HWND targetHwnd, ULONG flags)
-{
-    if (!targetHwnd || !IsWindow(targetHwnd))
-        return false;
-
-    if (IsIconic(targetHwnd))
-        ShowWindow(targetHwnd, SW_RESTORE);
-
-    UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-    if ((flags & MK_WND_FLAG_NOACTIVATE) && !(flags & MK_WND_FLAG_FOREGROUND))
-        swpFlags |= SWP_NOACTIVATE;
-
-    HWND insertAfter = HWND_TOP;
-    if (flags & MK_WND_FLAG_TOPMOST)
-        insertAfter = HWND_TOPMOST;
-    else if (flags & MK_WND_FLAG_NOTOPMOST)
-        insertAfter = HWND_NOTOPMOST;
-
-    BOOL posOk = SetWindowPos(targetHwnd, insertAfter, 0, 0, 0, 0, swpFlags);
-
-    if (flags & MK_WND_FLAG_FOREGROUND)
-    {
-        HWND curFg = GetForegroundWindow();
-        DWORD curTid = GetCurrentThreadId();
-        DWORD fgTid = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
-        DWORD dstTid = GetWindowThreadProcessId(targetHwnd, nullptr);
-
-        if (fgTid != 0 && fgTid != curTid)
-            AttachThreadInput(curTid, fgTid, TRUE);
-        if (dstTid != 0 && dstTid != curTid && dstTid != fgTid)
-            AttachThreadInput(curTid, dstTid, TRUE);
-
-        BringWindowToTop(targetHwnd);
-        BOOL fgOk = SetForegroundWindow(targetHwnd);
-        if (!fgOk && shmCtx && shmCtx->Active)
-        {
-            // 非注入纯硬件扫描码 ALT (MakeCode 0x38) 解锁前台窗口锁后二次激活
-            MK_KEY_INPUT_REQ altReq{};
-            altReq.MakeCode = 0x38;
-            altReq.Flags = MK_KEY_FLAG_CLICK;
-            altReq.UnitId = 0xFFFF;
-            altReq.HoldMs = 10;
-            ShmClient::SendKey(shmCtx, &altReq, altReq.HoldMs, altReq.Flags);
-            BringWindowToTop(targetHwnd);
-            fgOk = SetForegroundWindow(targetHwnd);
-        }
-
-        if (dstTid != 0 && dstTid != curTid && dstTid != fgTid)
-            AttachThreadInput(curTid, dstTid, FALSE);
-        if (fgTid != 0 && fgTid != curTid)
-            AttachThreadInput(curTid, fgTid, FALSE);
-
-        posOk = posOk || fgOk;
-    }
-
-    return posOk != FALSE;
-}
+#endif
 
 #ifndef MK_MOUSE_INPUT_REQ_DEFINED
 #define MK_MOUSE_INPUT_REQ_DEFINED
@@ -492,13 +459,7 @@ static bool RunKeyboardInputTest(bool interactive, bool shmModeActive)
     printf("=======================================================\n");
 
     DRV_BOOT_CONFIG_EX cfgEx = {};
-    cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
-    cfgEx.Base.TransportMode = 0;
-    cfgEx.Base.Port = 0;
-    uint64_t k1 = DEFAULT_TEST_SESSION_TOKEN;
-    uint64_t k2 = ~DEFAULT_TEST_SESSION_TOKEN;
-    memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
-    memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
+    FillTestBootConfig(cfgEx);
 
     MK_LOADER_SHM_CTX shmCtx{};
     if (!ShmClient::Open(&shmCtx, &cfgEx, 0))
@@ -506,7 +467,7 @@ static bool RunKeyboardInputTest(bool interactive, bool shmModeActive)
         LOG_ERR("[SHM] ShmClient::Open failed (verify MapleDrv driver is loaded and Control Mailbox is ready).");
         return false;
     }
-    LOG_OK("[SHM] Connected via Zero-IOCTL Control Mailbox (Lane2 SHM input ready, Cookie=0x%llX).", shmCtx.Cookie);
+    LOG_OK("[SHM] Connected + AuthHeartbeat verified (Lane2 SHM input ready, Cookie=0x%llX).", shmCtx.Cookie);
 
     while (true)
     {
@@ -548,7 +509,7 @@ static bool RunKeyboardInputTest(bool interactive, bool shmModeActive)
 
         MK_KEY_INPUT_REQ req = {};
         req.MakeCode = scanCode;
-        req.UnitId = 0xFFFF; // 广播至所有已解析的 KeyboardClass 设备，避开多键盘虚设备遮蔽
+        req.UnitId = 0; // 单键盘主索引，避免存在远程桌面键盘时按两次
 
         if (action == 1)
         {
@@ -1026,24 +987,19 @@ static bool RunWindowTopmostTest(bool shmModeActive)
 {
     (void)shmModeActive;
     printf("\n=======================================================\n");
-    printf(" [Test] Notepad Topmost & Foreground Activation (R3 + Lane2 ALT SHM)\n");
+    printf(" [Test] Notepad Topmost & Foreground Activation (Kernel APC Lane2 SHM)\n");
     printf("=======================================================\n");
 
     DRV_BOOT_CONFIG_EX cfgEx = {};
-    cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
-    cfgEx.Base.TransportMode = 0;
-    cfgEx.Base.Port = 0;
-    uint64_t k1 = DEFAULT_TEST_SESSION_TOKEN;
-    uint64_t k2 = ~DEFAULT_TEST_SESSION_TOKEN;
-    memcpy(&cfgEx.Base.SessionToken[0], &k1, 8);
-    memcpy(&cfgEx.Base.SessionToken[8], &k2, 8);
+    FillTestBootConfig(cfgEx);
 
     MK_LOADER_SHM_CTX shmCtx{};
-    const bool shmOk = ShmClient::Open(&shmCtx, &cfgEx, 0);
-    if (shmOk)
-        LOG_OK("Connected to Zero-IOCTL SHM input fallback (Cookie=0x%llX).", shmCtx.Cookie);
-    else
-        LOG_WARN("Driver SHM unavailable; testing pure R3 SetWindowPos + AttachThreadInput.");
+    if (!ShmClient::Open(&shmCtx, &cfgEx, 0))
+    {
+        LOG_ERR("Driver Zero-IOCTL SHM connect failed; kernel topmost requires active driver.");
+        return false;
+    }
+    LOG_OK("Connected + AuthHeartbeat verified (Cookie=0x%llX).", shmCtx.Cookie);
 
     while (true)
     {
@@ -1101,7 +1057,8 @@ static bool RunWindowTopmostTest(bool shmModeActive)
         else
             flags = MK_WND_FLAG_FOREGROUND;
 
-        bool ok = ApplyWindowTopmostR3(&shmCtx, targetHwnd, flags);
+        int32_t ntSt = 0;
+        bool ok = ShmClient::SetWindowTopmost(&shmCtx, targetHwnd, flags, &ntSt);
         Sleep(50);
 
         bool isNowTopmost = (GetWindowLongPtrW(targetHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1109,20 +1066,17 @@ static bool RunWindowTopmostTest(bool shmModeActive)
 
         if (ok)
         {
-            LOG_OK("R3 + SHM Window activation succeeded! Verified Topmost=%s, Foreground=%s",
+            LOG_OK("Kernel SHM Topmost succeeded! Verified Topmost=%s, Foreground=%s",
                    isNowTopmost ? "YES" : "NO", isNowFg ? "YES" : "NO");
         }
         else
         {
-            LOG_ERR("R3 + SHM Window activation failed (GLE=%lu)", GetLastError());
+            LOG_ERR("Kernel SHM Topmost failed (NTSTATUS=0x%08X)", static_cast<uint32_t>(ntSt));
         }
     }
 
-    if (shmOk)
-    {
-        ShmClient::CloseInputDevice(&shmCtx);
-        ShmClient::Close(&shmCtx);
-    }
+    ShmClient::CloseInputDevice(&shmCtx);
+    ShmClient::Close(&shmCtx);
     return true;
 }
 
@@ -1187,6 +1141,11 @@ int wmain(int argc, wchar_t *argv[])
         {
             testTopmostRequested = true;
             interactive = false;
+        }
+        else if (_wcsicmp(argv[i], L"--card-key") == 0 && i + 1 < argc)
+        {
+            WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, g_TestCardKey, sizeof(g_TestCardKey), nullptr, nullptr);
+            g_TestCardKey[sizeof(g_TestCardKey) - 1] = '\0';
         }
         else if (_wcsicmp(argv[i], L"--unload") == 0)
         {
@@ -1325,11 +1284,12 @@ int wmain(int argc, wchar_t *argv[])
     uint64_t counter = sec / g_Step;
     bootConfigEx.Base.AuthToken = CalcToken(counter, GetCurrentProcessId());
 
-    // 默认填充 16 字节默认防伪会话鉴权熵 (SessionToken: 0x8899AABBCCDDEEFFULL)
-    uint64_t defSessionToken = DEFAULT_TEST_SESSION_TOKEN;
-    uint64_t defSessionToken2 = ~DEFAULT_TEST_SESSION_TOKEN;
-    memcpy(&bootConfigEx.Base.SessionToken[0], &defSessionToken, 8);
-    memcpy(&bootConfigEx.Base.SessionToken[8], &defSessionToken2, 8);
+    // 默认填充 16 字节防伪会话鉴权熵 (支持 --card-key 覆盖)
+    DRV_BOOT_CONFIG_EX authSrc = {};
+    FillTestBootConfig(authSrc);
+    memcpy(bootConfigEx.Base.SessionToken, authSrc.Base.SessionToken, sizeof(bootConfigEx.Base.SessionToken));
+    if (authSrc.CardKey[0] != '\0')
+        strcpy_s(bootConfigEx.CardKey, sizeof(bootConfigEx.CardKey), authSrc.CardKey);
 
     // ---- 默认传入上报 URL 参数 ----
     strcpy_s(bootConfigEx.LoginUrl, sizeof(bootConfigEx.LoginUrl), "https://112.5.37.106:4000");
@@ -1533,7 +1493,7 @@ int wmain(int argc, wchar_t *argv[])
         printf("     4. Unload Driver & Cleanup Services (Stop and remove i225v / Machenike services)\n");
         printf("     5. SHM Zero-IOCTL Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
         printf("     6. Keyboard Input Test (Lane2 SHM Hold/Click/Make/Break)\n");
-        printf("     7. Notepad Topmost & Foreground Test (R3 + Lane2 ALT SHM)\n");
+        printf("     7. Notepad Topmost & Foreground Test (Kernel APC Lane2 SHM)\n");
         printf(" Enter option [1-7] (Press Enter for default: 1. SCM Spoof Mode): ");
         fflush(stdout);
 
@@ -1605,7 +1565,7 @@ int wmain(int argc, wchar_t *argv[])
         printf("     2. Unload Driver & Cleanup (Stop and remove i225v service)\n");
         printf("     3. SHM Zero-IOCTL Self-Test (4-Lane SHM + QueryCr3 + PT-Cache + ChainBatch + Mouse)\n");
         printf("     4. Keyboard Input Test (Lane2 SHM Hold/Click/Make/Break)\n");
-        printf("     5. Notepad Topmost & Foreground Test (R3 + Lane2 ALT SHM)\n");
+        printf("     5. Notepad Topmost & Foreground Test (Kernel APC Lane2 SHM)\n");
         printf(" Enter option [1-5] (Press Enter for default: 1. Install & Start): ");
         fflush(stdout);
 

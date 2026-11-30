@@ -186,6 +186,14 @@ static NTSTATUS InitUserVar(IN PKLDR_DATA_TABLE_ENTRY DriverSection, OUT MACHENI
         str_RtlCreateAcl,
         str_RtlAddAccessAllowedAce,
         str_SeExports,
+        str_PsGetCurrentThreadWin32Thread,
+        str_PsGetThreadWin32Thread,
+        str_PsGetProcessPeb,
+        str_PsLookupThreadByThreadId,
+        str_IoThreadToProcess,
+        str_KeInitializeApc,
+        str_KeInsertQueueApc,
+        str_PsGetCurrentThreadId,
     };
     static_assert(sizeof(FunctionArray) / sizeof(FunctionArray[0]) * sizeof(ULONG_PTR) ==
                       FIELD_OFFSET(MACHENIKE_PFN, WskRegister),

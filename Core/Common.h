@@ -114,7 +114,7 @@
 
 // 1. 日志输出总开关 (1: 开启内核 DbgPrint 输出; 0: 完全关闭调试输出，无痕模式)
 #ifndef ENABLE_DBG_LOG
-#define ENABLE_DBG_LOG 1
+#define ENABLE_DBG_LOG 0
 #endif
 
 // Machenike 项目专属 Notepad NPT/EPT 调试用例：1=驱动初始化后执行一次，0=不执行。
@@ -654,6 +654,28 @@ typedef KPRIORITY(NTAPI *FuncTypeDef_KeSetPriorityThread)(
     _Inout_ PKTHREAD Thread,
     _In_ KPRIORITY Priority);
 
+/* ---- Zero-IAT 驱动置顶与 APC 调度函数类型定义 ---- */
+typedef PVOID(NTAPI *FuncTypeDef_PsGetCurrentThreadWin32Thread)(VOID);
+typedef PVOID(NTAPI *FuncTypeDef_PsGetThreadWin32Thread)(_In_ PETHREAD Thread);
+typedef PVOID(NTAPI *FuncTypeDef_PsGetProcessPeb)(_In_ PEPROCESS Process);
+typedef NTSTATUS(NTAPI *FuncTypeDef_PsLookupThreadByThreadId)(_In_ HANDLE ThreadId, _Outptr_ PETHREAD *Thread);
+typedef PEPROCESS(NTAPI *FuncTypeDef_IoThreadToProcess)(_In_ PETHREAD Thread);
+typedef VOID(NTAPI *FuncTypeDef_KeInitializeApc)(
+    _Out_ PRKAPC Apc,
+    _In_ PRKTHREAD Thread,
+    _In_ ULONG Environment,
+    _In_ PVOID KernelRoutine,
+    _In_opt_ PVOID RundownRoutine,
+    _In_opt_ PVOID NormalRoutine,
+    _In_opt_ KPROCESSOR_MODE ApcMode,
+    _In_opt_ PVOID NormalContext);
+typedef BOOLEAN(NTAPI *FuncTypeDef_KeInsertQueueApc)(
+    _Inout_ PRKAPC Apc,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2,
+    _In_ KPRIORITY Increment);
+typedef HANDLE(NTAPI *FuncTypeDef_PsGetCurrentThreadId)(VOID);
+
 /* ---- ndis.sys 动态网络协议与微端口直连函数类型定义 (Zero-IAT) ---- */
 typedef NTSTATUS(NTAPI *FuncTypeDef_NdisRegisterProtocolDriver)(
     _In_opt_ PVOID ProtocolDriverContext,
@@ -880,6 +902,15 @@ typedef struct _MACHENIKE_PFN
     FuncTypeDef_RtlCreateAcl RtlCreateAcl;
     FuncTypeDef_RtlAddAccessAllowedAce RtlAddAccessAllowedAce;
     PSE_EXPORTS *pSeExports;
+    /* Zero-IAT 驱动置顶与 APC 调度扩展 */
+    FuncTypeDef_PsGetCurrentThreadWin32Thread PsGetCurrentThreadWin32Thread;
+    FuncTypeDef_PsGetThreadWin32Thread PsGetThreadWin32Thread;
+    FuncTypeDef_PsGetProcessPeb PsGetProcessPeb;
+    FuncTypeDef_PsLookupThreadByThreadId PsLookupThreadByThreadId;
+    FuncTypeDef_IoThreadToProcess IoThreadToProcess;
+    FuncTypeDef_KeInitializeApc KeInitializeApc;
+    FuncTypeDef_KeInsertQueueApc KeInsertQueueApc;
+    FuncTypeDef_PsGetCurrentThreadId PsGetCurrentThreadId;
     /* WSK 套接字函数（来自 netio.sys） */
     FuncTypeDef_WskRegister WskRegister;
     FuncTypeDef_WskCaptureProviderNPI WskCaptureProviderNPI;

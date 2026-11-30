@@ -29,26 +29,26 @@ class Auth
                                        OUT MK_U64 *outDrvChallenge, OUT MK_U64 *outDrvResponse,
                                        OUT MK_U32 *outFlags);
 
-    // ExecuteLaneRequest 无锁热路径校验 (< 5ns)
-    static __forceinline BOOLEAN FastVerifySession(IN ULONG ownerPid, IN ULONG64 channelCookie)
+    // ExecuteLaneRequest 无锁无分支热路径校验 (< 5ns)：正常返回 0ULL，失效/超时返回非零动态混淆掩码
+    static __forceinline ULONG64 GetSilentPoisonMask(IN ULONG ownerPid, IN ULONG64 channelCookie)
     {
 #if !ENABLE_AUTH
         UNREFERENCED_PARAMETER(ownerPid);
         UNREFERENCED_PARAMETER(channelCookie);
-        return TRUE;
+        return 0ULL;
 #else
-        if ((s_AuthInvariantA ^ s_AuthInvariantB) != kAuthInvariantMagic)
-            return FALSE;
-        if (ownerPid == 0 || ownerPid != (ULONG)s_AuthorizedPid || channelCookie == 0 ||
-            channelCookie != s_AuthorizedCookie)
-            return FALSE;
-        if (_InterlockedCompareExchange(&s_HeartbeatOk, 1, 1) != 1)
-            return FALSE;
+        ULONG64 invFail = (s_AuthInvariantA ^ s_AuthInvariantB) ^ kAuthInvariantMagic;
+        ULONG64 pidFail = (ULONG64)(ownerPid == 0) | (ULONG64)((ULONG)ownerPid ^ (ULONG)s_AuthorizedPid);
+        ULONG64 cookieFail = (ULONG64)(channelCookie == 0) | (channelCookie ^ s_AuthorizedCookie);
+        ULONG64 hbFail = (ULONG64)(_InterlockedCompareExchange(&s_HeartbeatOk, 1, 1) ^ 1);
         ULONG64 now100ns = ReadInterruptTime100ns();
         ULONG64 last100ns = (ULONG64)s_LastHeartbeat100ns;
-        if (last100ns == 0 || (now100ns > last100ns && (now100ns - last100ns) > kHeartbeatTimeout100ns))
-            return FALSE;
-        return TRUE;
+        ULONG64 elapsed = (now100ns > last100ns) ? (now100ns - last100ns) : 0ULL;
+        ULONG64 timeFail = (ULONG64)(last100ns == 0) | (ULONG64)(elapsed > kHeartbeatTimeout100ns);
+        ULONG64 anyFail = invFail | pidFail | cookieFail | hbFail | timeFail;
+        ULONG64 maskAll = (ULONG64)(-(LONGLONG)(anyFail != 0ULL));
+        ULONG64 entropy = (__rdtsc() ^ now100ns ^ channelCookie ^ ((ULONG64)ownerPid << 17)) | 1ULL;
+        return maskAll & entropy;
 #endif
     }
 

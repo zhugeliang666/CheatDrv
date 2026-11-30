@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "Common.h"
+#include "ShmAbi.h"
 
 // 鼠标标志（与 Windows MOUSE_INPUT_DATA 对齐）
 #define MK_MOUSE_MOVE_RELATIVE    0x0000
@@ -62,6 +63,7 @@ class KeyboardInput
   public:
     static NTSTATUS SendKey(_In_ const MK_KEY_INPUT_REQ *pReq);
     static NTSTATUS SendMouse(_In_ const MK_MOUSE_INPUT_REQ *pReq);
+    static NTSTATUS SetWindowTopmost(_In_ const MK_SET_WINDOW_TOPMOST_REQ *pReq);
     static NTSTATUS CloseDevice();
     static VOID AbortPendingWaits();
 };

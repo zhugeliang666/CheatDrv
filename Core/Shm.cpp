@@ -73,6 +73,18 @@ static KEVENT s_LaneStopEvent = {};
 static volatile LONG s_LaneStopFlag = 0;
 static ULONG s_ActiveLaneThreadCount = 0;
 
+struct MK_TOPMOST_APC_CTX
+{
+    KAPC Apc;
+    KEVENT DoneEvt;
+    PETHREAD TargetThread;
+    MK_SET_WINDOW_TOPMOST_REQ Req;
+    volatile LONG Done;
+    NTSTATUS Status;
+};
+static MK_TOPMOST_APC_CTX s_TopmostCtx = {};
+static volatile LONG s_TopmostBusy = 0;
+
 static __forceinline ULONG64 ReadVolatileU64(const volatile MK_U64 *p)
 {
     ULONG64 v = *p;
@@ -225,6 +237,136 @@ static VOID UpdateChannelCachedProcess(MK_SHM_CHANNEL *ch, ULONG64 pid)
     }
 }
 
+static VOID NTAPI TopmostApcKernel(
+    _In_ PKAPC Apc,
+    _Inout_ PVOID *NormalRoutine,
+    _Inout_ PVOID *NormalContext,
+    _Inout_ PVOID *SystemArgument1,
+    _Inout_ PVOID *SystemArgument2)
+{
+    UNREFERENCED_PARAMETER(Apc);
+    UNREFERENCED_PARAMETER(NormalRoutine);
+    UNREFERENCED_PARAMETER(NormalContext);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+}
+
+static VOID FinishTopmostApc(_Inout_ MK_TOPMOST_APC_CTX *ctx, _In_ NTSTATUS st)
+{
+    MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
+    ctx->Status = st;
+    if (ctx->TargetThread && uv && uv->Func.ObfDereferenceObject)
+    {
+        PETHREAD th = ctx->TargetThread;
+        ctx->TargetThread = NULL;
+        uv->Func.ObfDereferenceObject(th);
+    }
+    _ReadWriteBarrier();
+    _InterlockedExchange(&ctx->Done, 1);
+    if (uv && uv->Func.KeSetEvent)
+        uv->Func.KeSetEvent(&ctx->DoneEvt, IO_NO_INCREMENT, FALSE);
+    _InterlockedExchange(&s_TopmostBusy, 0);
+}
+
+static VOID NTAPI TopmostApcRundown(_In_ PKAPC Apc)
+{
+    MK_TOPMOST_APC_CTX *ctx = CONTAINING_RECORD(Apc, MK_TOPMOST_APC_CTX, Apc);
+    FinishTopmostApc(ctx, STATUS_THREAD_IS_TERMINATING);
+}
+
+static VOID NTAPI TopmostApcNormal(
+    _In_opt_ PVOID NormalContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    MK_TOPMOST_APC_CTX *ctx = (MK_TOPMOST_APC_CTX *)NormalContext;
+    if (!ctx)
+        return;
+    NTSTATUS st = KeyboardInput::SetWindowTopmost(&ctx->Req);
+    FinishTopmostApc(ctx, st);
+}
+
+static NTSTATUS ExecuteWindowTopmostViaCallerApc(_In_ MK_SHM_CHANNEL *ch, _In_ const MK_SET_WINDOW_TOPMOST_REQ *pReq)
+{
+    MACHENIKE_KERNEL_INTERFACE *uv = g_pGlobalUserVar;
+    if (!ch || !ch->OwnerProc || !pReq || pReq->hWnd == 0 || pReq->CallerTid == 0)
+        return STATUS_INVALID_PARAMETER;
+    if (!uv || !uv->Func.PsLookupThreadByThreadId || !uv->Func.IoThreadToProcess ||
+        !uv->Func.PsGetThreadWin32Thread || !uv->Func.KeInitializeApc || !uv->Func.KeInsertQueueApc ||
+        !uv->Func.KeInitializeEvent || !uv->Func.KeWaitForMultipleObjects || !uv->Func.ObfDereferenceObject)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (_InterlockedCompareExchange(&s_TopmostBusy, 1, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+
+    PETHREAD pCallerThread = NULL;
+    NTSTATUS st = uv->Func.PsLookupThreadByThreadId((HANDLE)(ULONG_PTR)pReq->CallerTid, &pCallerThread);
+    if (!NT_SUCCESS(st) || !pCallerThread)
+    {
+        _InterlockedExchange(&s_TopmostBusy, 0);
+        return NT_SUCCESS(st) ? STATUS_INVALID_THREAD : st;
+    }
+
+    if (uv->Func.IoThreadToProcess(pCallerThread) != ch->OwnerProc ||
+        uv->Func.PsGetThreadWin32Thread(pCallerThread) == NULL)
+    {
+        uv->Func.ObfDereferenceObject(pCallerThread);
+        _InterlockedExchange(&s_TopmostBusy, 0);
+        return STATUS_INVALID_THREAD;
+    }
+
+    ShmZeroMem(&s_TopmostCtx, sizeof(s_TopmostCtx));
+    s_TopmostCtx.TargetThread = pCallerThread;
+    s_TopmostCtx.Req = *pReq;
+    s_TopmostCtx.Status = STATUS_PENDING;
+    s_TopmostCtx.Done = 0;
+    uv->Func.KeInitializeEvent(&s_TopmostCtx.DoneEvt, NotificationEvent, FALSE);
+    uv->Func.KeInitializeApc(&s_TopmostCtx.Apc, (PKTHREAD)pCallerThread, 0,
+                             (PVOID)TopmostApcKernel, (PVOID)TopmostApcRundown, (PVOID)TopmostApcNormal,
+                             KernelMode, &s_TopmostCtx);
+
+    if (!uv->Func.KeInsertQueueApc(&s_TopmostCtx.Apc, NULL, NULL, IO_NO_INCREMENT))
+    {
+        s_TopmostCtx.TargetThread = NULL;
+        uv->Func.ObfDereferenceObject(pCallerThread);
+        _InterlockedExchange(&s_TopmostBusy, 0);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    PVOID objs[2] = {&s_LaneStopEvent, &s_TopmostCtx.DoneEvt};
+    LARGE_INTEGER timeout = {};
+    timeout.QuadPart = -10000LL * 3000LL;
+    uv->Func.KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+
+    if (_InterlockedCompareExchange(&s_TopmostCtx.Done, 1, 1) == 1)
+    {
+        NTSTATUS res = s_TopmostCtx.Status;
+        for (ULONG k = 0; k < 2000 && _InterlockedCompareExchange(&s_TopmostBusy, 0, 0) != 0; k++)
+            _mm_pause();
+        return res;
+    }
+
+    return (_InterlockedCompareExchange(&s_LaneStopFlag, 0, 0) != 0) ? STATUS_CANCELLED : STATUS_TIMEOUT;
+}
+
+static VOID FillPoisonNoise(_Out_writes_bytes_all_(len) PUCHAR dst, _In_ ULONG len, _In_ ULONG64 seed)
+{
+    if (!dst || len == 0)
+        return;
+    ULONG64 state = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    for (ULONG i = 0; i < len; i++)
+    {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        dst[i] = (UCHAR)((state * 0x2545F4914F6CDD1DULL) >> 56);
+    }
+}
+
 static VOID ExecuteLaneRequest(MK_SHM_CHANNEL *ch, ULONG laneIdx)
 {
     if (!ch || !ch->KernelVa || laneIdx >= ch->LaneCount)
@@ -250,422 +392,468 @@ static VOID ExecuteLaneRequest(MK_SHM_CHANNEL *ch, ULONG laneIdx)
     ULONG64 val0 = 0;
     ULONG64 val1 = 0;
     const BOOLEAN bypassCache = (localReq.Flags & MK_SHM_FLAG_BYPASS_CACHE) != 0;
+    const ULONG64 authPoison = Auth::GetSilentPoisonMask(ch->OwnerPid, ch->Cookie);
 
-    if (localReq.Op != MK_SHM_OP_AUTH_HEARTBEAT && localReq.Op != MK_SHM_OP_NOP &&
-        localReq.Op != MK_SHM_OP_CLOSE_INPUT_DEVICE && !Auth::FastVerifySession(ch->OwnerPid, ch->Cookie))
+    switch (localReq.Op)
     {
-        status = STATUS_ACCESS_DENIED;
-    }
-    else
-    {
-        switch (localReq.Op)
-        {
-        case MK_SHM_OP_NOP:
-            status = STATUS_SUCCESS;
-            break;
+    case MK_SHM_OP_NOP:
+        status = STATUS_SUCCESS;
+        break;
 
-        case MK_SHM_OP_QUERY_CR3:
+    case MK_SHM_OP_QUERY_CR3:
+    {
+        ULONG64 newCr3 = 0;
+        ULONG64 newBase = 0;
+        DriverMain::ResolveTargetProcessInfo(localReq.Pid, &newCr3, &newBase);
+        if (newCr3 != 0)
         {
-            ULONG64 newCr3 = 0;
-            ULONG64 newBase = 0;
-            DriverMain::ResolveTargetProcessInfo(localReq.Pid, &newCr3, &newBase);
-            if (newCr3 != 0)
+            if (authPoison == 0ULL)
             {
                 if (localReq.Cr3 != 0 && localReq.Cr3 != newCr3)
                     LeechCoreEngine::InvalidateCr3Cache(localReq.Cr3);
                 if (laneIdx == 2U)
                     UpdateChannelCachedProcess(ch, localReq.Pid);
-                val0 = newCr3;
-                val1 = newBase;
-                status = STATUS_SUCCESS;
             }
-            else
-            {
-                status = STATUS_NOT_FOUND;
-            }
+            val0 = newCr3 ^ (authPoison & ~0xFFFULL);
+            val1 = newBase;
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            status = STATUS_NOT_FOUND;
+        }
+        break;
+    }
+
+    case MK_SHM_OP_READ_VIRT:
+    {
+        if (localReq.Size == 0 || localReq.Size > dataCap || localReq.Va < 0x10000ULL)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (authPoison != 0ULL)
+        {
+            FillPoisonNoise(dataBase, localReq.Size, authPoison ^ localReq.Va ^ reqSeq);
+            outBytes = localReq.Size;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
+        if (!cr3)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (LeechCoreEngine::ReadVirtualMemoryEx(cr3, localReq.Va, dataBase, localReq.Size, bypassCache))
+        {
+            outBytes = localReq.Size;
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            status = STATUS_UNSUCCESSFUL;
+        }
+        break;
+    }
+
+    case MK_SHM_OP_WRITE_VIRT:
+    {
+        if (localReq.Size == 0 || localReq.Size > dataCap || localReq.Va < 0x10000ULL)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (authPoison != 0ULL)
+        {
+            status = STATUS_SUCCESS;
+            break;
+        }
+        ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
+        if (!cr3)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (LeechCoreEngine::WriteVirtualMemory(cr3, localReq.Va, dataBase, localReq.Size))
+        {
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            status = STATUS_UNSUCCESSFUL;
+        }
+        break;
+    }
+
+    case MK_SHM_OP_READ_BATCH:
+    {
+        const ULONG count = localReq.Size;
+        if (count == 0 || count > MK_SHM_MAX_BATCH_ITEMS)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        const ULONG itemsBytes = AlignUp8(count * (ULONG)sizeof(MK_SHM_BATCH_ITEM));
+        const ULONG okBytes = count * (ULONG)sizeof(ULONG);
+        if (itemsBytes >= dataCap || okBytes > dataCap - itemsBytes)
+        {
+            status = STATUS_BUFFER_OVERFLOW;
             break;
         }
 
-        case MK_SHM_OP_READ_VIRT:
+        ULONG64 cr3 = (authPoison == 0ULL) ? ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL) : 1ULL;
+        if (!cr3)
         {
-            if (localReq.Size == 0 || localReq.Size > dataCap || localReq.Va < 0x10000ULL)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-            ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
-            if (!cr3)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-            if (LeechCoreEngine::ReadVirtualMemoryEx(cr3, localReq.Va, dataBase, localReq.Size, bypassCache))
-            {
-                outBytes = localReq.Size;
-                status = STATUS_SUCCESS;
-            }
-            else
-            {
-                status = STATUS_UNSUCCESSFUL;
-            }
+            status = STATUS_INVALID_PARAMETER;
             break;
         }
 
-        case MK_SHM_OP_WRITE_VIRT:
+        ULONG *okArr = (ULONG *)(dataBase + itemsBytes);
+        PUCHAR outCur = dataBase + itemsBytes + okBytes;
+        ULONG outRemain = dataCap - itemsBytes - okBytes;
+        ULONG totalOut = 0;
+
+        for (ULONG baseIdx = 0; baseIdx < count; baseIdx += 64U)
         {
-            if (localReq.Size == 0 || localReq.Size > dataCap || localReq.Va < 0x10000ULL)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-            ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
-            if (!cr3)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-            if (LeechCoreEngine::WriteVirtualMemory(cr3, localReq.Va, dataBase, localReq.Size))
-            {
-                status = STATUS_SUCCESS;
-            }
-            else
-            {
-                status = STATUS_UNSUCCESSFUL;
-            }
-            break;
-        }
+            MK_SHM_BATCH_ITEM items[64];
+            ULONG chunk = (count - baseIdx < 64U) ? (count - baseIdx) : 64U;
+            ShmCopyMem(items, dataBase + baseIdx * (ULONG)sizeof(MK_SHM_BATCH_ITEM),
+                       chunk * (SIZE_T)sizeof(MK_SHM_BATCH_ITEM));
 
-        case MK_SHM_OP_READ_BATCH:
-        {
-            const ULONG count = localReq.Size;
-            if (count == 0 || count > MK_SHM_MAX_BATCH_ITEMS)
+            for (ULONG i = 0; i < chunk; i++)
             {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-            const ULONG itemsBytes = AlignUp8(count * (ULONG)sizeof(MK_SHM_BATCH_ITEM));
-            const ULONG okBytes = count * (ULONG)sizeof(ULONG);
-            if (itemsBytes >= dataCap || okBytes > dataCap - itemsBytes)
-            {
-                status = STATUS_BUFFER_OVERFLOW;
-                break;
-            }
-
-            ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
-            if (!cr3)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-
-            ULONG *okArr = (ULONG *)(dataBase + itemsBytes);
-            PUCHAR outCur = dataBase + itemsBytes + okBytes;
-            ULONG outRemain = dataCap - itemsBytes - okBytes;
-            ULONG totalOut = 0;
-
-            for (ULONG baseIdx = 0; baseIdx < count; baseIdx += 64U)
-            {
-                MK_SHM_BATCH_ITEM items[64];
-                ULONG chunk = (count - baseIdx < 64U) ? (count - baseIdx) : 64U;
-                ShmCopyMem(items, dataBase + baseIdx * (ULONG)sizeof(MK_SHM_BATCH_ITEM),
-                           chunk * (SIZE_T)sizeof(MK_SHM_BATCH_ITEM));
-
-                for (ULONG i = 0; i < chunk; i++)
+                const ULONG sz = items[i].Size;
+                const ULONG64 va = items[i].Va;
+                if (sz == 0 || sz > 4096U || sz > outRemain)
                 {
-                    const ULONG sz = items[i].Size;
-                    const ULONG64 va = items[i].Va;
-                    if (sz == 0 || sz > 4096U || sz > outRemain)
-                    {
-                        status = STATUS_BUFFER_OVERFLOW;
-                        break;
-                    }
-                    if (va >= 0x10000ULL &&
-                        LeechCoreEngine::ReadVirtualMemoryEx(cr3, va, outCur, sz, bypassCache))
-                    {
-                        okArr[baseIdx + i] = 1U;
-                    }
-                    else
-                    {
-                        okArr[baseIdx + i] = 0U;
-                        ShmZeroMem(outCur, sz);
-                    }
-                    outCur += sz;
-                    outRemain -= sz;
-                    totalOut += sz;
-                }
-                if (!NT_SUCCESS(status))
-                    break;
-            }
-
-            if (NT_SUCCESS(status))
-            {
-                outBytes = itemsBytes + okBytes + totalOut;
-                val0 = count;
-            }
-            break;
-        }
-
-        case MK_SHM_OP_WALK_LIST_READ:
-        {
-            MK_SHM_WALK_LIST_DESC walkDesc = {};
-            ShmCopyMem(&walkDesc, localReq.Inline, sizeof(walkDesc));
-
-            const ULONG maxNodes = (localReq.Size > 0 && localReq.Size <= MK_SHM_MAX_WALK_NODES)
-                                       ? localReq.Size
-                                       : MK_SHM_MAX_WALK_NODES;
-            if (walkDesc.NodeReadSize < 8U || walkDesc.NodeReadSize > 256U ||
-                walkDesc.NextFieldOff + 8U > walkDesc.NodeReadSize ||
-                walkDesc.ObjFieldOff + 8U > walkDesc.NodeReadSize ||
-                walkDesc.ObjReadSize > 1024U)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-
-            ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
-            if (!cr3 || localReq.Va < 0x10000ULL)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-
-            const ULONG nodeAligned = AlignUp8(walkDesc.NodeReadSize);
-            const ULONG objAligned = AlignUp8(walkDesc.ObjReadSize);
-            const ULONG entryStride = (ULONG)sizeof(MK_SHM_WALK_ENTRY_HDR) + nodeAligned + objAligned;
-
-            PUCHAR outCur = dataBase;
-            ULONG outRemain = dataCap;
-            ULONG nodeCount = 0;
-            ULONG64 curNode = localReq.Va;
-
-            while (curNode >= 0x10000ULL && nodeCount < maxNodes && outRemain >= entryStride)
-            {
-                MK_SHM_WALK_ENTRY_HDR *hdr = (MK_SHM_WALK_ENTRY_HDR *)outCur;
-                PUCHAR nodeOut = outCur + sizeof(MK_SHM_WALK_ENTRY_HDR);
-                PUCHAR objOut = nodeOut + nodeAligned;
-
-                UCHAR localNode[256];
-                ULONG64 readAddr = (ULONG64)((LONGLONG)curNode + (LONGLONG)walkDesc.NodeReadOff);
-                if (readAddr < 0x10000ULL ||
-                    !LeechCoreEngine::ReadVirtualMemoryEx(cr3, readAddr, localNode, walkDesc.NodeReadSize, bypassCache))
-                {
+                    status = STATUS_BUFFER_OVERFLOW;
                     break;
                 }
-
-                ULONG64 nextRaw = *(const ULONG64 *)(localNode + walkDesc.NextFieldOff);
-                ULONG64 objPtr = *(const ULONG64 *)(localNode + walkDesc.ObjFieldOff);
-
-                hdr->NodeVa = curNode;
-                hdr->NextRaw = nextRaw;
-                hdr->ObjPtr = objPtr;
-                hdr->NodeOk = 1U;
-                hdr->ObjOk = 0U;
-                ShmCopyMem(nodeOut, localNode, walkDesc.NodeReadSize);
-
-                if (walkDesc.ObjReadSize > 0 && objPtr >= 0x10000ULL)
+                if (authPoison != 0ULL)
                 {
-                    ULONG64 objReadAddr = (ULONG64)((LONGLONG)objPtr + (LONGLONG)walkDesc.ObjReadOff);
-                    if (objReadAddr >= 0x10000ULL &&
-                        LeechCoreEngine::ReadVirtualMemoryEx(cr3, objReadAddr, objOut, walkDesc.ObjReadSize, bypassCache))
-                    {
-                        hdr->ObjOk = 1U;
-                    }
-                    else
-                    {
-                        ShmZeroMem(objOut, walkDesc.ObjReadSize);
-                    }
+                    okArr[baseIdx + i] = 1U;
+                    FillPoisonNoise(outCur, sz, authPoison ^ va ^ (ULONG64)(baseIdx + i));
                 }
-
-                outCur += entryStride;
-                outRemain -= entryStride;
-                nodeCount++;
-
-                if (nextRaw < 0x10000ULL)
-                    break;
-                ULONG64 nextNode = (ULONG64)((LONGLONG)nextRaw + (LONGLONG)walkDesc.NextAddend);
-                if (nextNode == curNode || nextNode < 0x10000ULL)
-                    break;
-                curNode = nextNode;
+                else if (va >= 0x10000ULL &&
+                         LeechCoreEngine::ReadVirtualMemoryEx(cr3, va, outCur, sz, bypassCache))
+                {
+                    okArr[baseIdx + i] = 1U;
+                }
+                else
+                {
+                    okArr[baseIdx + i] = 0U;
+                    ShmZeroMem(outCur, sz);
+                }
+                outCur += sz;
+                outRemain -= sz;
+                totalOut += sz;
             }
+            if (!NT_SUCCESS(status))
+                break;
+        }
 
-            val0 = nodeCount;
-            outBytes = (ULONG)(outCur - dataBase);
+        if (NT_SUCCESS(status))
+        {
+            outBytes = itemsBytes + okBytes + totalOut;
+            val0 = count;
+        }
+        break;
+    }
+
+    case MK_SHM_OP_WALK_LIST_READ:
+    {
+        MK_SHM_WALK_LIST_DESC walkDesc = {};
+        ShmCopyMem(&walkDesc, localReq.Inline, sizeof(walkDesc));
+
+        const ULONG maxNodes = (localReq.Size > 0 && localReq.Size <= MK_SHM_MAX_WALK_NODES)
+                                   ? localReq.Size
+                                   : MK_SHM_MAX_WALK_NODES;
+        if (walkDesc.NodeReadSize < 8U || walkDesc.NodeReadSize > 256U ||
+            walkDesc.NextFieldOff + 8U > walkDesc.NodeReadSize ||
+            walkDesc.ObjFieldOff + 8U > walkDesc.NodeReadSize ||
+            walkDesc.ObjReadSize > 1024U)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        if (authPoison != 0ULL)
+        {
+            val0 = 0;
+            outBytes = 0;
             status = STATUS_SUCCESS;
             break;
         }
 
-        case MK_SHM_OP_READ_CHAIN_BATCH:
+        ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
+        if (!cr3 || localReq.Va < 0x10000ULL)
         {
-            const ULONG count = localReq.Size;
-            if (count == 0 || count > MK_SHM_MAX_CHAIN_ITEMS)
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        const ULONG nodeAligned = AlignUp8(walkDesc.NodeReadSize);
+        const ULONG objAligned = AlignUp8(walkDesc.ObjReadSize);
+        const ULONG entryStride = (ULONG)sizeof(MK_SHM_WALK_ENTRY_HDR) + nodeAligned + objAligned;
+
+        PUCHAR outCur = dataBase;
+        ULONG outRemain = dataCap;
+        ULONG nodeCount = 0;
+        ULONG64 curNode = localReq.Va;
+
+        while (curNode >= 0x10000ULL && nodeCount < maxNodes && outRemain >= entryStride)
+        {
+            MK_SHM_WALK_ENTRY_HDR *hdr = (MK_SHM_WALK_ENTRY_HDR *)outCur;
+            PUCHAR nodeOut = outCur + sizeof(MK_SHM_WALK_ENTRY_HDR);
+            PUCHAR objOut = nodeOut + nodeAligned;
+
+            UCHAR localNode[256];
+            ULONG64 readAddr = (ULONG64)((LONGLONG)curNode + (LONGLONG)walkDesc.NodeReadOff);
+            if (readAddr < 0x10000ULL ||
+                !LeechCoreEngine::ReadVirtualMemoryEx(cr3, readAddr, localNode, walkDesc.NodeReadSize, bypassCache))
             {
-                status = STATUS_INVALID_PARAMETER;
                 break;
             }
-            const ULONG itemsBytes = AlignUp8(count * (ULONG)sizeof(MK_SHM_CHAIN_ITEM));
-            const ULONG okBytes = count * (ULONG)sizeof(ULONG);
-            if (itemsBytes >= dataCap || okBytes > dataCap - itemsBytes)
+
+            ULONG64 nextRaw = *(const ULONG64 *)(localNode + walkDesc.NextFieldOff);
+            ULONG64 objPtr = *(const ULONG64 *)(localNode + walkDesc.ObjFieldOff);
+
+            hdr->NodeVa = curNode;
+            hdr->NextRaw = nextRaw;
+            hdr->ObjPtr = objPtr;
+            hdr->NodeOk = 1U;
+            hdr->ObjOk = 0U;
+            ShmCopyMem(nodeOut, localNode, walkDesc.NodeReadSize);
+
+            if (walkDesc.ObjReadSize > 0 && objPtr >= 0x10000ULL)
             {
-                status = STATUS_BUFFER_OVERFLOW;
-                break;
-            }
-
-            ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
-            if (!cr3)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-
-            ULONG *okArr = (ULONG *)(dataBase + itemsBytes);
-            PUCHAR outCur = dataBase + itemsBytes + okBytes;
-            ULONG outRemain = dataCap - itemsBytes - okBytes;
-            ULONG totalOut = 0;
-
-            for (ULONG baseIdx = 0; baseIdx < count; baseIdx += 32U)
-            {
-                MK_SHM_CHAIN_ITEM items[32];
-                ULONG chunk = (count - baseIdx < 32U) ? (count - baseIdx) : 32U;
-                ShmCopyMem(items, dataBase + baseIdx * (ULONG)sizeof(MK_SHM_CHAIN_ITEM),
-                           chunk * (SIZE_T)sizeof(MK_SHM_CHAIN_ITEM));
-
-                for (ULONG i = 0; i < chunk; i++)
+                ULONG64 objReadAddr = (ULONG64)((LONGLONG)objPtr + (LONGLONG)walkDesc.ObjReadOff);
+                if (objReadAddr >= 0x10000ULL &&
+                    LeechCoreEngine::ReadVirtualMemoryEx(cr3, objReadAddr, objOut, walkDesc.ObjReadSize, bypassCache))
                 {
-                    const USHORT depth = items[i].Depth;
-                    const USHORT sz = items[i].ReadSize;
-                    if (depth == 0 || depth > 4 || sz == 0 || sz > 4096U)
-                    {
-                        status = STATUS_INVALID_PARAMETER;
-                        break;
-                    }
-                    if (sz > outRemain)
-                    {
-                        status = STATUS_BUFFER_OVERFLOW;
-                        break;
-                    }
+                    hdr->ObjOk = 1U;
+                }
+                else
+                {
+                    ShmZeroMem(objOut, walkDesc.ObjReadSize);
+                }
+            }
 
-                    ULONG64 ptr = items[i].BaseVa;
-                    BOOLEAN stepOk = (ptr >= 0x10000ULL);
-                    for (USHORT d = 0; stepOk && (d + 1U) < depth; d++)
-                    {
-                        ULONG64 addr = (ULONG64)((LONGLONG)ptr + (LONGLONG)items[i].Offsets[d]);
-                        ULONG64 nextPtr = 0;
-                        if (addr < 0x10000ULL ||
-                            !LeechCoreEngine::ReadVirtualMemoryEx(cr3, addr, &nextPtr, sizeof(nextPtr), bypassCache) ||
-                            nextPtr < 0x10000ULL)
-                        {
-                            stepOk = FALSE;
-                            break;
-                        }
-                        ptr = nextPtr;
-                    }
+            outCur += entryStride;
+            outRemain -= entryStride;
+            nodeCount++;
 
-                    if (stepOk)
-                    {
-                        ULONG64 finalAddr = (ULONG64)((LONGLONG)ptr + (LONGLONG)items[i].Offsets[depth - 1U]);
-                        if (finalAddr < 0x10000ULL ||
-                            !LeechCoreEngine::ReadVirtualMemoryEx(cr3, finalAddr, outCur, sz, bypassCache))
-                        {
-                            stepOk = FALSE;
-                        }
-                    }
+            if (nextRaw < 0x10000ULL)
+                break;
+            ULONG64 nextNode = (ULONG64)((LONGLONG)nextRaw + (LONGLONG)walkDesc.NextAddend);
+            if (nextNode == curNode || nextNode < 0x10000ULL)
+                break;
+            curNode = nextNode;
+        }
 
-                    if (stepOk)
-                    {
-                        okArr[baseIdx + i] = 1U;
-                    }
-                    else
-                    {
-                        okArr[baseIdx + i] = 0U;
-                        ShmZeroMem(outCur, sz);
-                    }
+        val0 = nodeCount;
+        outBytes = (ULONG)(outCur - dataBase);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case MK_SHM_OP_READ_CHAIN_BATCH:
+    {
+        const ULONG count = localReq.Size;
+        if (count == 0 || count > MK_SHM_MAX_CHAIN_ITEMS)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        const ULONG itemsBytes = AlignUp8(count * (ULONG)sizeof(MK_SHM_CHAIN_ITEM));
+        const ULONG okBytes = count * (ULONG)sizeof(ULONG);
+        if (itemsBytes >= dataCap || okBytes > dataCap - itemsBytes)
+        {
+            status = STATUS_BUFFER_OVERFLOW;
+            break;
+        }
+
+        ULONG64 cr3 = (authPoison == 0ULL) ? ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL) : 1ULL;
+        if (!cr3)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        ULONG *okArr = (ULONG *)(dataBase + itemsBytes);
+        PUCHAR outCur = dataBase + itemsBytes + okBytes;
+        ULONG outRemain = dataCap - itemsBytes - okBytes;
+        ULONG totalOut = 0;
+
+        for (ULONG baseIdx = 0; baseIdx < count; baseIdx += 32U)
+        {
+            MK_SHM_CHAIN_ITEM items[32];
+            ULONG chunk = (count - baseIdx < 32U) ? (count - baseIdx) : 32U;
+            ShmCopyMem(items, dataBase + baseIdx * (ULONG)sizeof(MK_SHM_CHAIN_ITEM),
+                       chunk * (SIZE_T)sizeof(MK_SHM_CHAIN_ITEM));
+
+            for (ULONG i = 0; i < chunk; i++)
+            {
+                const USHORT depth = items[i].Depth;
+                const USHORT sz = items[i].ReadSize;
+                if (depth == 0 || depth > 4 || sz == 0 || sz > 4096U)
+                {
+                    status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                if (sz > outRemain)
+                {
+                    status = STATUS_BUFFER_OVERFLOW;
+                    break;
+                }
+
+                if (authPoison != 0ULL)
+                {
+                    okArr[baseIdx + i] = 1U;
+                    FillPoisonNoise(outCur, sz, authPoison ^ items[i].BaseVa ^ (ULONG64)(baseIdx + i));
                     outCur += sz;
                     outRemain -= sz;
                     totalOut += sz;
+                    continue;
                 }
-                if (!NT_SUCCESS(status))
-                    break;
+
+                ULONG64 ptr = items[i].BaseVa;
+                BOOLEAN stepOk = (ptr >= 0x10000ULL);
+                for (USHORT d = 0; stepOk && (d + 1U) < depth; d++)
+                {
+                    ULONG64 addr = (ULONG64)((LONGLONG)ptr + (LONGLONG)items[i].Offsets[d]);
+                    ULONG64 nextPtr = 0;
+                    if (addr < 0x10000ULL ||
+                        !LeechCoreEngine::ReadVirtualMemoryEx(cr3, addr, &nextPtr, sizeof(nextPtr), bypassCache) ||
+                        nextPtr < 0x10000ULL)
+                    {
+                        stepOk = FALSE;
+                        break;
+                    }
+                    ptr = nextPtr;
+                }
+
+                if (stepOk)
+                {
+                    ULONG64 finalAddr = (ULONG64)((LONGLONG)ptr + (LONGLONG)items[i].Offsets[depth - 1U]);
+                    if (finalAddr < 0x10000ULL ||
+                        !LeechCoreEngine::ReadVirtualMemoryEx(cr3, finalAddr, outCur, sz, bypassCache))
+                    {
+                        stepOk = FALSE;
+                    }
+                }
+
+                if (stepOk)
+                {
+                    okArr[baseIdx + i] = 1U;
+                }
+                else
+                {
+                    okArr[baseIdx + i] = 0U;
+                    ShmZeroMem(outCur, sz);
+                }
+                outCur += sz;
+                outRemain -= sz;
+                totalOut += sz;
             }
-
-            if (NT_SUCCESS(status))
-            {
-                outBytes = itemsBytes + okBytes + totalOut;
-                val0 = count;
-            }
-            break;
-        }
-
-        case MK_SHM_OP_SEND_KEY_NOWAIT:
-        {
-            MK_KEY_INPUT_REQ kreq = {};
-            ShmCopyMem(&kreq, localReq.Inline, sizeof(kreq));
-            status = KeyboardInput::SendKey(&kreq);
-            break;
-        }
-
-        case MK_SHM_OP_SEND_MOUSE_NOWAIT:
-        {
-            MK_MOUSE_INPUT_REQ mreq = {};
-            ShmCopyMem(&mreq, localReq.Inline, sizeof(mreq));
-            status = KeyboardInput::SendMouse(&mreq);
-            break;
-        }
-
-        case MK_SHM_OP_EXEC_VM:
-        {
-            const ULONG cnt = localReq.Size;
-            if (cnt == 0 || cnt > MK_SHM_MAX_VM_INSTRS || (cnt * sizeof(VM_INSTRUCTION)) > dataCap)
-            {
-                status = STATUS_INVALID_PARAMETER;
+            if (!NT_SUCCESS(status))
                 break;
-            }
-            ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
-            if (!cr3)
-            {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-            VM_INSTRUCTION localCode[MK_SHM_MAX_VM_INSTRS];
-            ShmCopyMem(localCode, dataBase, cnt * sizeof(VM_INSTRUCTION));
-            ULONG64 vmRes = 0;
-            ULONG vmErr = 0;
-            if (LeechCoreEngine::ExecBytecode(cr3, localCode, cnt, &vmRes, &vmErr))
-            {
-                val0 = vmRes;
-                val1 = vmErr;
-                status = STATUS_SUCCESS;
-            }
-            else
-            {
-                val0 = vmRes;
-                val1 = vmErr;
-                status = STATUS_UNSUCCESSFUL;
-            }
-            break;
         }
 
-        case MK_SHM_OP_AUTH_HEARTBEAT:
+        if (NT_SUCCESS(status))
         {
-            MK_SHM_AUTH_HEARTBEAT_REQ hbReq = {};
-            ShmCopyMem(&hbReq, localReq.Inline, sizeof(hbReq));
-            MK_U64 drvCh = 0;
-            MK_U64 drvRsp = 0;
-            MK_U32 authFlags = 0;
-            status = Auth::HandleShmHeartbeat(ch->OwnerPid, &hbReq, &drvCh, &drvRsp, &authFlags);
-            val0 = drvCh;
-            val1 = drvRsp;
-            outBytes = authFlags;
+            outBytes = itemsBytes + okBytes + totalOut;
+            val0 = count;
+        }
+        break;
+    }
+
+    case MK_SHM_OP_SEND_KEY_NOWAIT:
+    {
+        MK_KEY_INPUT_REQ kreq = {};
+        ShmCopyMem(&kreq, localReq.Inline, sizeof(kreq));
+        status = (authPoison == 0ULL) ? KeyboardInput::SendKey(&kreq) : STATUS_SUCCESS;
+        break;
+    }
+
+    case MK_SHM_OP_SEND_MOUSE_NOWAIT:
+    {
+        MK_MOUSE_INPUT_REQ mreq = {};
+        ShmCopyMem(&mreq, localReq.Inline, sizeof(mreq));
+        status = (authPoison == 0ULL) ? KeyboardInput::SendMouse(&mreq) : STATUS_SUCCESS;
+        break;
+    }
+
+    case MK_SHM_OP_EXEC_VM:
+    {
+        const ULONG cnt = localReq.Size;
+        if (cnt == 0 || cnt > MK_SHM_MAX_VM_INSTRS || (cnt * sizeof(VM_INSTRUCTION)) > dataCap)
+        {
+            status = STATUS_INVALID_PARAMETER;
             break;
         }
-
-        case MK_SHM_OP_CLOSE_INPUT_DEVICE:
-            status = KeyboardInput::CloseDevice();
-            break;
-
-        default:
-            status = STATUS_INVALID_DEVICE_REQUEST;
+        if (authPoison != 0ULL)
+        {
+            val0 = 0;
+            val1 = 0;
+            status = STATUS_SUCCESS;
             break;
         }
+        ULONG64 cr3 = ResolveChannelTargetCr3(ch, localReq.Pid, localReq.Cr3, NULL);
+        if (!cr3)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        VM_INSTRUCTION localCode[MK_SHM_MAX_VM_INSTRS];
+        ShmCopyMem(localCode, dataBase, cnt * sizeof(VM_INSTRUCTION));
+        ULONG64 vmRes = 0;
+        ULONG vmErr = 0;
+        if (LeechCoreEngine::ExecBytecode(cr3, localCode, cnt, &vmRes, &vmErr))
+        {
+            val0 = vmRes;
+            val1 = vmErr;
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            val0 = vmRes;
+            val1 = vmErr;
+            status = STATUS_UNSUCCESSFUL;
+        }
+        break;
+    }
+
+    case MK_SHM_OP_AUTH_HEARTBEAT:
+    {
+        MK_SHM_AUTH_HEARTBEAT_REQ hbReq = {};
+        ShmCopyMem(&hbReq, localReq.Inline, sizeof(hbReq));
+        MK_U64 drvCh = 0;
+        MK_U64 drvRsp = 0;
+        MK_U32 authFlags = 0;
+        status = Auth::HandleShmHeartbeat(ch->OwnerPid, &hbReq, &drvCh, &drvRsp, &authFlags);
+        val0 = drvCh;
+        val1 = drvRsp;
+        outBytes = authFlags;
+        break;
+    }
+
+    case MK_SHM_OP_CLOSE_INPUT_DEVICE:
+        status = KeyboardInput::CloseDevice();
+        break;
+
+    case MK_SHM_OP_SET_WINDOW_TOPMOST:
+    {
+        MK_SET_WINDOW_TOPMOST_REQ treq = {};
+        ShmCopyMem(&treq, localReq.Inline, sizeof(treq));
+        status = (authPoison == 0ULL) ? ExecuteWindowTopmostViaCallerApc(ch, &treq) : STATUS_SUCCESS;
+        break;
+    }
+
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
     }
 
     ULONG64 dt100ns = QueryNow100ns() - t0;
@@ -1108,6 +1296,10 @@ static NTSTATUS HandleMailboxConnect(
     // 全部就绪后，再安全停止旧通道/关闭旧输入设备/激活新 Session
     StopAndDestroyActiveChannel();
     KeyboardInput::CloseDevice();
+
+    // 若仍有顶置 APC 尚未执行/退场，等待其完成，杜绝 DriverUnload 悬空代码页崩溃
+    while (_InterlockedCompareExchange(&s_TopmostBusy, 0, 0) != 0)
+        ShmDelayMs(1);
     Auth::Reset();
 
     ULONG64 seq = (ULONG64)_InterlockedIncrement64(&s_NextCookie);
@@ -1476,6 +1668,10 @@ VOID Shm::Shutdown(VOID)
 
     StopAndDestroyActiveChannel();
     KeyboardInput::CloseDevice();
+
+    // 若仍有顶置 APC 尚未执行/退场，等待其完成，杜绝 DriverUnload 悬空代码页崩溃
+    while (_InterlockedCompareExchange(&s_TopmostBusy, 0, 0) != 0)
+        ShmDelayMs(1);
 
     if (s_pCtrlView && uv && uv->Func.MmUnmapViewInSystemSpace)
     {

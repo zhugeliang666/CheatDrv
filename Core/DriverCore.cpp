@@ -2145,6 +2145,15 @@ NTSTATUS MachenikeUserVarInit(IN PKLDR_DATA_TABLE_ENTRY DriverSection, OUT MACHE
         str_RtlCreateAcl,
         str_RtlAddAccessAllowedAce,
         str_SeExports,
+        /* Zero-IAT 驱动置顶与 APC 调度扩展 */
+        str_PsGetCurrentThreadWin32Thread,
+        str_PsGetThreadWin32Thread,
+        str_PsGetProcessPeb,
+        str_PsLookupThreadByThreadId,
+        str_IoThreadToProcess,
+        str_KeInitializeApc,
+        str_KeInsertQueueApc,
+        str_PsGetCurrentThreadId,
     };
     MACHENIKE_PFN pfnTable = {};
     MACHENIKE_KERNEL_INTERFACE *UserVar = NULL;

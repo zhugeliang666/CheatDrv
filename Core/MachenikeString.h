@@ -236,3 +236,12 @@
 #define str_RtlCreateAcl (0x9D275DC4)
 #define str_RtlAddAccessAllowedAce (0xFFB64476)
 #define str_SeExports (0x2ABE40ED)
+/* Zero-IAT 驱动置顶与 APC 调度扩展 Hash */
+#define str_PsGetCurrentThreadWin32Thread (0xEDD80315)
+#define str_PsGetThreadWin32Thread (0xD49AA548)
+#define str_PsGetProcessPeb (0x3A4B9571)
+#define str_PsLookupThreadByThreadId (0xE926F5A3)
+#define str_IoThreadToProcess (0xFF910D44)
+#define str_KeInitializeApc (0xA149AA6A)
+#define str_KeInsertQueueApc (0x1BE389F6)
+#define str_PsGetCurrentThreadId (0x362B84CB)
