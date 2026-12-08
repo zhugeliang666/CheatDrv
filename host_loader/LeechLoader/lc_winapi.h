@@ -524,7 +524,7 @@ extern "C"
         CHAR szModuleA[128];
         WCHAR wszModuleW[128];
         LPCSTR szFunction;
-        SIZE_T i = 0, j = 0;
+        SIZE_T i = 0, j = 0, lastDot = (SIZE_T)-1;
         BOOL fHasExtension = FALSE;
         HMODULE hModule;
         WORD wOrdinal = 0;
@@ -532,28 +532,28 @@ extern "C"
         {
             return NULL;
         }
-        while (szForwarder[i] && szForwarder[i] != '.' && i < sizeof(szModuleA) - 5)
+        for (i = 0; szForwarder[i]; i++)
         {
-            szModuleA[i] = szForwarder[i];
             if (szForwarder[i] == '.')
             {
-                fHasExtension = TRUE;
+                lastDot = i;
             }
-            i++;
         }
-        if (szForwarder[i] != '.')
+        if (lastDot == (SIZE_T)-1 || lastDot == 0 || lastDot >= sizeof(szModuleA) - 5)
         {
             return NULL;
         }
-        szModuleA[i] = 0;
-        szFunction = szForwarder + i + 1;
-        for (j = 0; j < i; j++)
+        for (i = 0; i < lastDot; i++)
         {
-            if (szModuleA[j] == '.')
+            szModuleA[i] = szForwarder[i];
+            if (szModuleA[i] == '.')
             {
                 fHasExtension = TRUE;
             }
         }
+        szModuleA[lastDot] = 0;
+        szFunction = szForwarder + lastDot + 1;
+        i = lastDot;
         if (!fHasExtension && i < sizeof(szModuleA) - 4)
         {
             szModuleA[i++] = '.';
@@ -640,7 +640,7 @@ extern "C"
         for (i = 0; i < pExport->NumberOfNames; i++)
         {
             LPCSTR szExportName = (LPCSTR)(pbModule + pdwNames[i]);
-            if ((LcWinApi_HashA(szExportName) != dwProcHash) && (!LcWinApi_StrEqualsA(szExportName, szProcName)))
+            if ((LcWinApi_HashA(szExportName) != dwProcHash) || (!LcWinApi_StrEqualsA(szExportName, szProcName)))
             {
                 continue;
             }

@@ -827,8 +827,8 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                 if (++consecFrameSyncFailures == 2)
                 {
                     ExceptionReporter_ReportFormat("UsbServer_Magic", STATUS_INVALID_IMAGE_FORMAT,
-                        "Magic mismatch: 0x%08X (exp 0x%08X), pipe=0x%02X, Key=0x%016llX after consecutive desync",
-                        pHdr->dwMagic, LEECHRPC_MSGMAGIC, currentIn, Transport_GetSessionCryptKey());
+                        "Magic mismatch: 0x%08X (exp 0x%08X), pipe=0x%02X after consecutive desync",
+                        pHdr->dwMagic, LEECHRPC_MSGMAGIC, currentIn);
                 }
                 cbOffset = cbRecvTail;
                 break;

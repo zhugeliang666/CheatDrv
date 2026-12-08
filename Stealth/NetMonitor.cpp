@@ -123,7 +123,6 @@ __declspec(noinline) ULONG NetMonitor::CheckTcpipHooks(VOID)
 
     __try
     {
-        VMProtectBeginUltra("NetMonitor::CheckTcpipHooks");
         do
         {
             if (!g_bAceDetected || g_AceModuleCount == 0)
@@ -337,7 +336,6 @@ __declspec(noinline) ULONG NetMonitor::CheckTcpipHooks(VOID)
                 }
             }
         } while (FALSE);
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -373,7 +371,6 @@ __declspec(noinline) ULONG NetMonitor::CheckTdiAttached(VOID)
 
     __try
     {
-        VMProtectBeginUltra("NetMonitor::CheckTdiAttached");
         do
         {
             if (!g_bAceDetected || g_AceModuleCount == 0)
@@ -455,7 +452,6 @@ __declspec(noinline) ULONG NetMonitor::CheckTdiAttached(VOID)
                 pFileObj = NULL;
             }
         } while (FALSE);
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -484,7 +480,6 @@ __declspec(noinline) static PVOID *NetMonitor_LocateNdisFilterDriverList(VOID)
 
     __try
     {
-        VMProtectBeginUltra("NetMonitor::LocateNdisFilterDriverList");
         do
         {
             if (g_pFilterDriverList)
@@ -536,7 +531,6 @@ __declspec(noinline) static PVOID *NetMonitor_LocateNdisFilterDriverList(VOID)
                 }
             }
         } while (FALSE);
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -556,7 +550,6 @@ __declspec(noinline) ULONG NetMonitor::CheckNdisFilters(VOID)
 
     __try
     {
-        VMProtectBeginUltra("NetMonitor::CheckNdisFilters");
         do
         {
             if (!g_bAceDetected || g_AceModuleCount == 0)
@@ -653,7 +646,6 @@ __declspec(noinline) ULONG NetMonitor::CheckNdisFilters(VOID)
                 count++;
             }
         } while (FALSE);
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -677,7 +669,6 @@ __declspec(noinline) ULONG NetMonitor::CheckWskDispatch(VOID)
 
     __try
     {
-        VMProtectBeginUltra("NetMonitor::CheckWskDispatch");
 #if ENABLE_TRANSPORT_MODES
         do
         {
@@ -737,7 +728,6 @@ __declspec(noinline) ULONG NetMonitor::CheckWskDispatch(VOID)
             }
         } while (FALSE);
 #endif
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -758,7 +748,6 @@ __declspec(noinline) ULONG NetMonitor::CheckWskDispatch(VOID)
 __declspec(noinline) ULONG NetMonitor::CheckWfpCallouts(VOID)
 {
     ULONG wfpAlarms = 0;
-    VMProtectBeginUltra("NetMonitor::CheckWfpCallouts");
     do
     {
         /* 严格门禁：若为 USB 传输模式，网络不经过宿主 WFP 过滤栈，绝不替换 Callout 且不产生误报 */
@@ -851,7 +840,6 @@ __declspec(noinline) ULONG NetMonitor::CheckWfpCallouts(VOID)
             }
         }
     } while (FALSE);
-    VMProtectEnd();
 
     return wfpAlarms;
 }
@@ -863,7 +851,6 @@ __declspec(noinline) ULONG NetMonitor::CheckWfpCallouts(VOID)
  */
 __declspec(noinline) VOID NetMonitor::ScanAll(VOID)
 {
-    VMProtectBeginUltra("NetMonitor::ScanAll");
     static ULONG s_scanRound = 0;
     s_scanRound++;
 
@@ -890,7 +877,6 @@ __declspec(noinline) VOID NetMonitor::ScanAll(VOID)
                 s_scanRound);
         }
     }
-    VMProtectEnd();
 }
 
 NTSTATUS NetMonitor::Init(VOID)

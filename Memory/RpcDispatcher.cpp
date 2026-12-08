@@ -534,6 +534,12 @@ static NTSTATUS MkRpc_HandleHeartbeat(_In_ PLEECHRPC_MSG_HDR pReq, _In_ ULONG cb
     ULONG64 driverChallenge = 0;
     ULONG64 driverResponse = 0;
     BOOLEAN fUseHeartbeatStruct = (cbIn >= sizeof(LEECHRPC_MSG_HEARTBEAT));
+#if ENABLE_AUTH
+    if (!fUseHeartbeatStruct)
+    {
+        return STATUS_ACCESS_DENIED;
+    }
+#endif
 
     if (fUseHeartbeatStruct)
     {
@@ -549,7 +555,7 @@ static NTSTATUS MkRpc_HandleHeartbeat(_In_ PLEECHRPC_MSG_HDR pReq, _In_ ULONG cb
         return STATUS_ACCESS_DENIED;
     }
 
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     // 免认证调试模式：无论客户端发送何种心跳结构，始终回复标准 24 字节 PING_RSP，
     // 兼容所有历史版本的 LeechCore / VMM 客户端，杜绝客户端由于 cbMsg!=24 判定失败而主动 Close 断开
     ULONG cbRsp = sizeof(LEECHRPC_MSG_HDR);
@@ -1246,7 +1252,7 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
     }
     if (pHdr->dwMagic != LEECHRPC_MSGMAGIC || pHdr->cbMsg != cbIn)
     {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
         // 免认证调试模式：若收到带默认密钥 0x8899AABBCCDDEEFF 掩码的报文，原位解密修正整包并放行
         if (pHdr->dwMagic == (LEECHRPC_MSGMAGIC ^ 0xCCDDEEFF) || pHdr->dwMagic == 0x1C87C898)
         {
@@ -1273,11 +1279,18 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
         DBG("MkRpc_DispatchCommand: Invalid magic=0x%08X (exp=0x%08X) or cbMsg=%u != cbIn=%u", pHdr->dwMagic, LEECHRPC_MSGMAGIC,
             pHdr->cbMsg, cbIn);
         ExceptionReporter::ReportFormat("MkRpc_DispatchCommand", STATUS_INVALID_IMAGE_FORMAT,
-            "Magic mismatch: got 0x%08X (exp 0x%08X), cbMsg=%u, cbIn=%u, CurKey=0x%016llX",
-            pHdr->dwMagic, LEECHRPC_MSGMAGIC, pHdr->cbMsg, cbIn, TransportManager::GetSessionCryptKey());
+            "Magic mismatch: got 0x%08X (exp 0x%08X), cbMsg=%u, cbIn=%u",
+            pHdr->dwMagic, LEECHRPC_MSGMAGIC, pHdr->cbMsg, cbIn);
         return STATUS_INVALID_PARAMETER;
 #endif
     }
+
+#if ENABLE_AUTH
+    if (TransportManager::GetSessionCryptKey() == 0 || !DrvSecurity::IsLeaseVerified())
+    {
+        return STATUS_ACCESS_DENIED;
+    }
+#endif
 
     if (pHdr->tpMsg == LEECHRPC_MSGTYPE_PING_REQ || pHdr->tpMsg == LEECHRPC_MSGTYPE_KEEPALIVE_REQ)
     {
@@ -1290,8 +1303,6 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
         return hbStatus;
     }
 
-    // 报文已通过会话密钥解密且 Magic/长度校验吻合，证明对端持有合法 SessionCryptKey，自动刷新活跃心跳时间戳
-    DrvSecurity::RefreshHeartbeat();
     if (pHdr->tpMsg == LEECHRPC_MSGTYPE_OPEN_REQ)
     {
         if (cbIn < sizeof(LEECHRPC_MSG_OPEN))

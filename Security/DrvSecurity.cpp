@@ -86,10 +86,9 @@ NTSTATUS DrvSecurity::ParseTokenFromFileName(IN PUNICODE_STRING FileName, OUT UL
     return status;
 }
 
-ULONG DrvSecurity::CalcToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONGLONG Counter, IN ULONG ProcessId)
+static ULONG CalcTokenRaw(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONGLONG Counter, IN ULONG ProcessId)
 {
     ULONG token = 0;
-    VMProtectBeginUltra("DrvSecurity::CalcToken");
     if (UserVar)
     {
         UCHAR msg[16] = {0};
@@ -100,14 +99,53 @@ ULONG DrvSecurity::CalcToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONGLON
         UINT64 Hash = Utils::SipHash24(UserVar->SipHashKey, msg, sizeof(msg));
         token = (ULONG)(Hash ^ (Hash >> 32));
     }
+    return token;
+}
+
+ULONG DrvSecurity::CalcToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONGLONG Counter, IN ULONG ProcessId)
+{
+    ULONG token = 0;
+    VMProtectBeginUltra("DrvSecurity::CalcToken");
+    token = CalcTokenRaw(UserVar, Counter, ProcessId);
     VMProtectEnd();
     return token;
+}
+
+// 原子租约状态
+static volatile LONG s_LeaseVerified = 0;
+static volatile ULONG64 s_LeaseStartInterruptTime = 0;
+static volatile ULONG s_LeaseDurationSec = 0;
+
+BOOLEAN DrvSecurity::IsLeaseVerified()
+{
+#if !ENABLE_AUTH
+    return TRUE;
+#else
+    return (InterlockedCompareExchange(&s_LeaseVerified, 0, 0) != 0) ? TRUE : FALSE;
+#endif
+}
+
+BOOLEAN DrvSecurity::IsLeaseAlive()
+{
+#if !ENABLE_AUTH
+    return TRUE;
+#else
+    if (!IsLeaseVerified())
+    {
+        return FALSE;
+    }
+    ULONG64 startTime = (ULONG64)InterlockedCompareExchange64((volatile LONG64 *)&s_LeaseStartInterruptTime, 0, 0);
+    ULONG durSec = (ULONG)InterlockedCompareExchange((volatile LONG *)&s_LeaseDurationSec, 0, 0);
+    ULONG64 nowTime = KeQueryInterruptTime();
+    ULONG64 elapsedSec = (nowTime >= startTime) ? ((nowTime - startTime) / 10000000ULL) : 0;
+    return (elapsedSec <= (ULONG64)durSec + 120ULL) ? TRUE : FALSE;
+#endif
 }
 
 BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONGLONG Counter, IN ULONG ProcessId,
                                    IN ULONG CurrentToken, IN int window)
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(UserVar);
     UNREFERENCED_PARAMETER(Counter);
     UNREFERENCED_PARAMETER(ProcessId);
@@ -115,6 +153,11 @@ BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN UL
     UNREFERENCED_PARAMETER(window);
     return TRUE;
 #else
+    if (InterlockedCompareExchange(&s_LeaseVerified, 0, 0) != 0 && !IsLeaseAlive())
+    {
+        DBG("[-] DrvSecurity::ValidateToken: Lease expired");
+        return FALSE;
+    }
     BOOLEAN result = FALSE;
     VMProtectBeginUltra("DrvSecurity::ValidateToken");
     if (!UserVar)
@@ -127,7 +170,7 @@ BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN UL
     {
         for (LONGLONG i = -window; i <= window; i++)
         {
-            if (CalcToken(UserVar, (ULONGLONG)((LONGLONG)Counter + i), ProcessId) == CurrentToken)
+            if (CalcTokenRaw(UserVar, (ULONGLONG)((LONGLONG)Counter + i), ProcessId) == CurrentToken)
             {
                 result = TRUE;
                 break;
@@ -144,7 +187,7 @@ BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN UL
                                             ProcessId, CurrentToken, Counter, window);
             for (LONGLONG i = -window; i <= window; i++)
             {
-                ULONG expToken = CalcToken(UserVar, (ULONGLONG)((LONGLONG)Counter + i), ProcessId);
+                ULONG expToken = CalcTokenRaw(UserVar, (ULONGLONG)((LONGLONG)Counter + i), ProcessId);
                 DBG("    -> Candidate Token[offset %lld, counter %llu]: 0x%08X", i, (ULONGLONG)((LONGLONG)Counter + i),
                     expToken);
                 UNREFERENCED_PARAMETER(expToken);
@@ -159,39 +202,34 @@ BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN UL
 BOOLEAN DrvSecurity::ValidateToken(IN MACHENIKE_KERNEL_INTERFACE *UserVar, IN ULONG ProcessId, IN ULONG CurrentToken,
                                    IN int window)
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(UserVar);
     UNREFERENCED_PARAMETER(ProcessId);
     UNREFERENCED_PARAMETER(CurrentToken);
     UNREFERENCED_PARAMETER(window);
     return TRUE;
 #else
-    BOOLEAN result = FALSE;
-    VMProtectBeginUltra("DrvSecurity::ValidateTokenAutoTime");
     if (!UserVar)
     {
         DBG("[-] DrvSecurity::ValidateToken failed: UserVar is NULL");
         ExceptionReporter::Report("DrvSecurity::ValidateToken", STATUS_DEVICE_NOT_READY,
                                   "Authentication failed: UserVar is NULL");
+        return FALSE;
     }
-    else if (UserVar->Step == 0)
+    if (UserVar->Step == 0)
     {
         DBG("[-] DrvSecurity::ValidateToken failed: UserVar->Step is 0");
         ExceptionReporter::Report("DrvSecurity::ValidateToken", STATUS_INVALID_DEVICE_STATE,
                                   "Authentication failed: token step is zero");
+        return FALSE;
     }
-    else
-    {
-        LARGE_INTEGER curTime;
-        KeQuerySystemTime(&curTime);
-        ULONGLONG sec = (ULONGLONG)curTime.QuadPart / 10000000ULL;
-        ULONGLONG unixSec = (sec >= 11644473600ULL) ? (sec - 11644473600ULL) : 0;
-        ULONGLONG counter = unixSec / UserVar->Step;
+    LARGE_INTEGER curTime;
+    KeQuerySystemTime(&curTime);
+    ULONGLONG sec = (ULONGLONG)curTime.QuadPart / 10000000ULL;
+    ULONGLONG unixSec = (sec >= 11644473600ULL) ? (sec - 11644473600ULL) : 0;
+    ULONGLONG counter = unixSec / UserVar->Step;
 
-        result = ValidateToken(UserVar, counter, ProcessId, CurrentToken, window);
-    }
-    VMProtectEnd();
-    return result;
+    return ValidateToken(UserVar, counter, ProcessId, CurrentToken, window);
 #endif
 }
 
@@ -263,11 +301,11 @@ ULONG DrvSecurity::EncryptReportData(const char *plainStr, CHAR *outHexBuf, ULON
 // ------------------------------------------------------------
 #define INTEGRITY_SAMPLE_SIZE 64
 static volatile ULONG s_FuncHashBaseline[4] = {0};
-static volatile BOOLEAN s_IntegrityInitialized = FALSE;
+static volatile LONG s_IntegrityState = 0; // 0: 未初始化, 1: 初始化中, 2: 已初始化
 
 VOID DrvSecurity::InitTextIntegrity()
 {
-    if (s_IntegrityInitialized)
+    if (InterlockedCompareExchange(&s_IntegrityState, 1, 0) != 0)
         return;
 
     BOOLEAN (*pfnValidate)(MACHENIKE_KERNEL_INTERFACE *, ULONG, ULONG, int) = &DrvSecurity::ValidateToken;
@@ -281,44 +319,50 @@ VOID DrvSecurity::InitTextIntegrity()
             s_FuncHashBaseline[i] = Utils::CalcAdler32((const UCHAR *)targetFuncs[i], INTEGRITY_SAMPLE_SIZE);
         }
     }
-    s_IntegrityInitialized = TRUE;
+    InterlockedExchange(&s_IntegrityState, 2);
 }
 
 BOOLEAN DrvSecurity::VerifyTextIntegrity()
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     return TRUE;
 #else
-    if (!s_IntegrityInitialized)
+    VMProtectBeginUltra("DrvSecurity::VerifyTextIntegrity");
+    volatile BOOLEAN ok = TRUE;
+    LONG state = InterlockedCompareExchange(&s_IntegrityState, 0, 0);
+    if (state == 0)
     {
         InitTextIntegrity();
-        return TRUE;
     }
-
-    BOOLEAN (*pfnValidate)(MACHENIKE_KERNEL_INTERFACE *, ULONG, ULONG, int) = &DrvSecurity::ValidateToken;
-    const PVOID targetFuncs[4] = {(PVOID)pfnValidate, (PVOID)&DrvSecurity::ScanAndDecryptUserPayload,
-                                  (PVOID)&DriverCore::DispatchCreate, (PVOID)&TransportManager::GetSessionCryptKey};
-
-    for (int i = 0; i < 4; i++)
+    else if (state == 2)
     {
-        if (targetFuncs[i])
+        BOOLEAN (*pfnValidate)(MACHENIKE_KERNEL_INTERFACE *, ULONG, ULONG, int) = &DrvSecurity::ValidateToken;
+        const PVOID targetFuncs[4] = {(PVOID)pfnValidate, (PVOID)&DrvSecurity::ScanAndDecryptUserPayload,
+                                      (PVOID)&DriverCore::DispatchCreate, (PVOID)&TransportManager::GetSessionCryptKey};
+
+        for (int i = 0; i < 4; i++)
         {
-            ULONG curHash = Utils::CalcAdler32((const UCHAR *)targetFuncs[i], INTEGRITY_SAMPLE_SIZE);
-            if (curHash != s_FuncHashBaseline[i])
+            if (targetFuncs[i])
             {
-                DBG("[-] DrvSecurity::VerifyTextIntegrity: Integrity check failed! func[%d] at %p hash=0x%08X "
-                    "(baseline=0x%08X)",
-                    i, targetFuncs[i], curHash, s_FuncHashBaseline[i]);
-                ExceptionReporter::ReportFormat("DrvSecurity::VerifyTextIntegrity", STATUS_IMAGE_CHECKSUM_MISMATCH,
-                    "Integrity check failed: func[%d] at %p hash=0x%08X baseline=0x%08X",
-                    i, targetFuncs[i], curHash, s_FuncHashBaseline[i]);
-                // 检测到内存被 Patch (如 0xCC, 0x90, 0xEB, 0xE9)，彻底置空动态密钥，使传输链路静默瘫痪
-                TransportManager::SetSessionCryptKey(0);
-                return FALSE;
+                ULONG curHash = Utils::CalcAdler32((const UCHAR *)targetFuncs[i], INTEGRITY_SAMPLE_SIZE);
+                if (curHash != s_FuncHashBaseline[i])
+                {
+                    DBG("[-] DrvSecurity::VerifyTextIntegrity: Integrity check failed! func[%d] at %p hash=0x%08X "
+                        "(baseline=0x%08X)",
+                        i, targetFuncs[i], curHash, s_FuncHashBaseline[i]);
+                    ExceptionReporter::ReportFormat("DrvSecurity::VerifyTextIntegrity", STATUS_IMAGE_CHECKSUM_MISMATCH,
+                        "Integrity check failed: func[%d] at %p hash=0x%08X baseline=0x%08X",
+                        i, targetFuncs[i], curHash, s_FuncHashBaseline[i]);
+                    // 检测到内存被 Patch (如 0xCC, 0x90, 0xEB, 0xE9)，彻底置空动态密钥，使传输链路静默瘫痪
+                    TransportManager::SetSessionCryptKey(0);
+                    ok = FALSE;
+                    break;
+                }
             }
         }
     }
-    return TRUE;
+    VMProtectEnd();
+    return ok;
 #endif
 }
 
@@ -327,6 +371,7 @@ BOOLEAN DrvSecurity::VerifyTextIntegrity()
 // ------------------------------------------------------------
 static volatile ULONG64 s_AuthInvariantA = 0;
 static volatile ULONG64 s_AuthInvariantB = 0;
+static volatile LONG s_AuthInvariantSeq = 0;
 #define AUTH_INVARIANT_TARGET 0xC001CAFEF00D1122ULL
 #define AUTH_INVARIANT_MULT 0x5DEECE66DULL
 #define AUTH_INVARIANT_ADD 0x00000000BULL
@@ -334,6 +379,7 @@ static volatile ULONG64 s_AuthInvariantB = 0;
 VOID DrvSecurity::SetAuthStateInvariant(ULONG64 seed)
 {
     VMProtectBeginUltra("DrvSecurity::SetAuthStateInvariant");
+    InterlockedIncrement(&s_AuthInvariantSeq); // 奇数：写入中
     if (seed == 0)
     {
         InterlockedExchange64((volatile LONG64 *)&s_AuthInvariantA, 0);
@@ -346,20 +392,43 @@ VOID DrvSecurity::SetAuthStateInvariant(ULONG64 seed)
         InterlockedExchange64((volatile LONG64 *)&s_AuthInvariantA, (LONG64)a);
         InterlockedExchange64((volatile LONG64 *)&s_AuthInvariantB, (LONG64)b);
     }
+    InterlockedIncrement(&s_AuthInvariantSeq); // 偶数：写入完成
     VMProtectEnd();
 }
 
 BOOLEAN DrvSecurity::VerifyAuthStateInvariant()
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     return TRUE;
 #else
     BOOLEAN result = FALSE;
     VMProtectBeginUltra("DrvSecurity::VerifyAuthStateInvariant");
-    ULONG64 a = (ULONG64)InterlockedCompareExchange64((volatile LONG64 *)&s_AuthInvariantA, 0, 0);
-    ULONG64 b = (ULONG64)InterlockedCompareExchange64((volatile LONG64 *)&s_AuthInvariantB, 0, 0);
+    ULONG64 a = 0;
+    ULONG64 b = 0;
+    BOOLEAN seqConsistent = FALSE;
+    for (int retry = 0; retry < 64; retry++)
+    {
+        LONG seq1 = InterlockedCompareExchange(&s_AuthInvariantSeq, 0, 0);
+        if (seq1 & 1)
+        {
+            _mm_pause();
+            continue;
+        }
+        a = (ULONG64)InterlockedCompareExchange64((volatile LONG64 *)&s_AuthInvariantA, 0, 0);
+        b = (ULONG64)InterlockedCompareExchange64((volatile LONG64 *)&s_AuthInvariantB, 0, 0);
+        LONG seq2 = InterlockedCompareExchange(&s_AuthInvariantSeq, 0, 0);
+        if (seq1 == seq2)
+        {
+            seqConsistent = TRUE;
+            break;
+        }
+    }
 
-    if (a == 0 && b == 0)
+    if (!seqConsistent)
+    {
+        DBG("[-] DrvSecurity::VerifyAuthStateInvariant: Seqlock read contention");
+    }
+    else if (a == 0 && b == 0)
     {
         DBG("[-] DrvSecurity::VerifyAuthStateInvariant: Auth invariant not initialized (A=0, B=0)");
     }
@@ -386,7 +455,7 @@ static volatile LONG64 s_LastHwbpFingerprint = 0;
 
 BOOLEAN DrvSecurity::AuditHardwareBreakpoints()
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     return TRUE;
 #else
     // 读取全部断点控制寄存器 DR7
@@ -441,59 +510,21 @@ BOOLEAN DrvSecurity::AuditHardwareBreakpoints()
 }
 
 // ------------------------------------------------------------
-// 方案五：双向动态心跳保活与超时阻断 (Mutual Challenge-Response Handshake)
+// 方案五：双向挑战应答握手 (Mutual Challenge-Response Handshake)
 // ------------------------------------------------------------
-static volatile LONGLONG s_LastHeartbeatTick = 0;
 static volatile ULONG64 s_CurrentDriverChallenge = 0;
 static volatile LONG s_HandshakeInitialized = 0;
-// 保活超时窗口：60 秒 (60 * 10000000 100ns 间隔)
-#define HEARTBEAT_TIMEOUT_TICKS (60ULL * 10000000ULL)
-
-VOID DrvSecurity::RefreshHeartbeat()
-{
-    LARGE_INTEGER cur;
-    KeQuerySystemTime(&cur);
-    InterlockedExchange64(&s_LastHeartbeatTick, cur.QuadPart);
-}
+static volatile LONG s_ChallengeFailCount = 0;
 
 VOID DrvSecurity::ResetChallengeState()
 {
     InterlockedExchange(&s_HandshakeInitialized, 0);
     InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, 0);
-    RefreshHeartbeat();
+    InterlockedExchange(&s_ChallengeFailCount, 0);
 }
 
-BOOLEAN DrvSecurity::VerifyHeartbeatAlive()
+static ULONG64 ComputeChallengeResponseRaw(ULONG64 qwChallenge, ULONG64 qwKey)
 {
-#if NO_AUTH || ENABLE_NO_AUTH
-    return TRUE;
-#else
-    LONGLONG last = InterlockedCompareExchange64(&s_LastHeartbeatTick, 0, 0);
-    if (last == 0)
-    {
-        return TRUE;
-    }
-    LARGE_INTEGER cur;
-    KeQuerySystemTime(&cur);
-    if ((cur.QuadPart - last) > (LONGLONG)HEARTBEAT_TIMEOUT_TICKS)
-    {
-        DBG("[-] DrvSecurity::VerifyHeartbeatAlive: Heartbeat timed out! Elapsed=%lld ticks (timeout=%llu)",
-            (cur.QuadPart - last), HEARTBEAT_TIMEOUT_TICKS);
-        ExceptionReporter::ReportFormat("DrvSecurity::VerifyHeartbeatAlive", STATUS_TIMEOUT,
-            "Heartbeat timed out: Elapsed=%lld ticks (timeout=%llu)", (cur.QuadPart - last), HEARTBEAT_TIMEOUT_TICKS);
-        // 仅重置握手挑战状态并顺延时间戳，严禁清空 SessionCryptKey，防止后续合法重连/心跳包解密失败陷入永久死锁
-        InterlockedExchange64(&s_LastHeartbeatTick, cur.QuadPart);
-        InterlockedExchange(&s_HandshakeInitialized, 0);
-        return FALSE;
-    }
-    return TRUE;
-#endif
-}
-
-ULONG64 DrvSecurity::ComputeChallengeResponse(ULONG64 qwChallenge, ULONG64 qwKey)
-{
-    UINT64 resp = 0;
-    VMProtectBeginUltra("DrvSecurity::ComputeChallengeResponse");
     // 基于 SipHash-2-4 轮函数的非线性映射单向哈希
     UINT64 k0 = qwKey;
     UINT64 k1 = qwKey ^ 0x736f6d6570736575ULL;
@@ -514,7 +545,14 @@ ULONG64 DrvSecurity::ComputeChallengeResponse(ULONG64 qwChallenge, ULONG64 qwKey
     SIPROUND;
     SIPROUND;
 
-    resp = (v0 ^ v1 ^ v2 ^ v3);
+    return (v0 ^ v1 ^ v2 ^ v3);
+}
+
+ULONG64 DrvSecurity::ComputeChallengeResponse(ULONG64 qwChallenge, ULONG64 qwKey)
+{
+    UINT64 resp = 0;
+    VMProtectBeginUltra("DrvSecurity::ComputeChallengeResponse");
+    resp = ComputeChallengeResponseRaw(qwChallenge, qwKey);
     VMProtectEnd();
     return resp;
 }
@@ -530,7 +568,7 @@ static __forceinline ULONG64 GetRandomChallengeSeed()
 BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse,
                                                ULONG64 *pqwDriverChallengeOut, ULONG64 *pqwDriverResponseOut)
 {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(qwClientResponse);
     ULONG64 curKey = TransportManager::GetSessionCryptKey();
     ULONG64 newDriverChallenge = GetRandomChallengeSeed();
@@ -543,7 +581,6 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
         *pqwDriverResponseOut =
             curKey ? ComputeChallengeResponse(qwClientChallenge, curKey) : (qwClientChallenge ^ 0xA5A5A5A5A5A5A5A5ULL);
 
-    RefreshHeartbeat();
     return TRUE;
 #else
     BOOLEAN result = FALSE;
@@ -555,52 +592,184 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
         ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_INVALID_DEVICE_STATE,
             "SessionCryptKey is 0 during handshake challenge");
     }
-    // 首次握手阶段：若尚未完成首轮挑战协商，或客户端初次连入请求初始挑战(qwClientResponse == 0)
-    else if (InterlockedCompareExchange(&s_HandshakeInitialized, 0, 0) == 0 || qwClientResponse == 0)
+    // 首次握手阶段：仅当尚未完成首轮挑战协商
+    else if (InterlockedCompareExchange(&s_HandshakeInitialized, 0, 0) == 0)
     {
         ULONG64 initDriverChallenge = GetRandomChallengeSeed();
         InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, (LONGLONG)initDriverChallenge);
         InterlockedExchange(&s_HandshakeInitialized, 1);
+        InterlockedExchange(&s_ChallengeFailCount, 0);
 
         if (pqwDriverChallengeOut)
             *pqwDriverChallengeOut = initDriverChallenge;
         if (pqwDriverResponseOut)
-            *pqwDriverResponseOut = ComputeChallengeResponse(qwClientChallenge, curKey);
+            *pqwDriverResponseOut = ComputeChallengeResponseRaw(qwClientChallenge, curKey);
 
-        RefreshHeartbeat();
         result = TRUE;
     }
     else
     {
         // 运行态动态验证：校验客户端针对上一轮驱动挑战值的应答
-        ULONG64 expectedClientRsp = ComputeChallengeResponse(s_CurrentDriverChallenge, curKey);
+        ULONG64 expectedClientRsp = ComputeChallengeResponseRaw(s_CurrentDriverChallenge, curKey);
         if (qwClientResponse != expectedClientRsp)
         {
             DBG("[-] DrvSecurity::VerifyAndRefreshChallenge: Challenge response mismatch! Got=0x%016llX, "
                 "Expected=0x%016llX",
                 qwClientResponse, expectedClientRsp);
             ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_WRONG_PASSWORD,
-                "Challenge mismatch: Got=0x%016llX Expected=0x%016llX Key=0x%016llX",
-                qwClientResponse, expectedClientRsp, curKey);
-            // 重置挑战状态以要求重新完成首轮握手，保留 SessionCryptKey 防止瞬时重连乱序导致整条会话永久死锁
-            InterlockedExchange(&s_HandshakeInitialized, 0);
+                "Challenge mismatch: Got=0x%016llX Expected=0x%016llX KeySet=%d",
+                qwClientResponse, expectedClientRsp, (curKey != 0) ? 1 : 0);
+            LONG failCount = InterlockedIncrement(&s_ChallengeFailCount);
+            if (failCount >= 3)
+            {
+                TransportManager::SetSessionCryptKey(0);
+                ResetChallengeState();
+            }
+            else
+            {
+                InterlockedExchange(&s_HandshakeInitialized, 0);
+            }
         }
         else
         {
-            // 验证通过，生成新一轮驱动随机挑战并计算对客户端的应答
+            // 验证通过，清零失败计数，生成新一轮驱动随机挑战并计算对客户端的应答
+            InterlockedExchange(&s_ChallengeFailCount, 0);
             ULONG64 newDriverChallenge = GetRandomChallengeSeed();
             InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, (LONGLONG)newDriverChallenge);
 
             if (pqwDriverChallengeOut)
                 *pqwDriverChallengeOut = newDriverChallenge;
             if (pqwDriverResponseOut)
-                *pqwDriverResponseOut = ComputeChallengeResponse(qwClientChallenge, curKey);
+                *pqwDriverResponseOut = ComputeChallengeResponseRaw(qwClientChallenge, curKey);
 
-            RefreshHeartbeat();
             result = TRUE;
         }
     }
     VMProtectEnd();
     return result;
+#endif
+}
+
+BOOLEAN DrvSecurity::VerifyAndApplyLeaseTicket(IN MACHENIKE_KERNEL_INTERFACE *UserVar,
+                                               IN const DRV_LEASE_TICKET_DATA *Ticket,
+                                               IN const CHAR *CardKey)
+{
+#if !ENABLE_AUTH
+    UNREFERENCED_PARAMETER(UserVar);
+    UNREFERENCED_PARAMETER(Ticket);
+    UNREFERENCED_PARAMETER(CardKey);
+    return TRUE;
+#else
+    volatile BOOLEAN verified = FALSE;
+    ULONG failCode = 0;
+
+    VMProtectBeginUltra("DrvSecurity::VerifyAndApplyLeaseTicket");
+    do
+    {
+        if (!UserVar || !Ticket)
+        {
+            failCode = 1;
+            break;
+        }
+
+        if (Ticket->Magic != DRV_LEASE_MAGIC ||
+            Ticket->Version != 2 ||
+            Ticket->DurationSec == 0 ||
+            Ticket->DurationSec > 300)
+        {
+            failCode = 2;
+            break;
+        }
+
+        if (!CardKey || CardKey[0] == '\0')
+        {
+            failCode = 3;
+            break;
+        }
+
+        UCHAR cardDigest[32] = { 0 };
+        SIZE_T keyLen = 0;
+        while (keyLen < 64 && CardKey[keyLen] != '\0')
+            keyLen++;
+        Utils::Sha256(reinterpret_cast<const UCHAR *>(CardKey), keyLen, cardDigest);
+        if (RtlCompareMemory(cardDigest, Ticket->CardKeyHash, 16) != 16)
+        {
+            failCode = 4;
+            break;
+        }
+
+        LARGE_INTEGER sysNow = { 0 };
+        KeQuerySystemTime(&sysNow);
+        const ULONGLONG kNtToUnixDiffSec = 11644473600ULL;
+        ULONGLONG sysSec = static_cast<ULONGLONG>(sysNow.QuadPart) / 10000000ULL;
+        if (sysSec <= kNtToUnixDiffSec)
+        {
+            failCode = 5;
+            break;
+        }
+        ULONGLONG nowUnix = sysSec - kNtToUnixDiffSec;
+        if (nowUnix < 1700000000ULL)
+        {
+            failCode = 5;
+            break;
+        }
+        if (nowUnix >= Ticket->IssueTs)
+        {
+            if ((nowUnix - Ticket->IssueTs) > (static_cast<ULONGLONG>(Ticket->DurationSec) + 120ULL))
+            {
+                failCode = 5;
+                break;
+            }
+        }
+        else
+        {
+            if ((Ticket->IssueTs - nowUnix) > 120ULL)
+            {
+                failCode = 5;
+                break;
+            }
+        }
+
+        const SIZE_T signedLen = FIELD_OFFSET(DRV_LEASE_TICKET_DATA, EcdsaSig);
+        if (!Utils::VerifyServerEcdsaP256(reinterpret_cast<const UCHAR *>(Ticket), signedLen, Ticket->EcdsaSig))
+        {
+            failCode = 6;
+            break;
+        }
+
+        RtlCopyMemory(UserVar->SipHashKey, Ticket->SessionDrvKey, sizeof(UserVar->SipHashKey));
+        InterlockedExchange64((volatile LONG64 *)&s_LeaseStartInterruptTime, (LONG64)KeQueryInterruptTime());
+        InterlockedExchange((volatile LONG *)&s_LeaseDurationSec, (LONG)Ticket->DurationSec);
+        InterlockedExchange(&s_LeaseVerified, 1);
+        verified = TRUE;
+    } while (FALSE);
+    VMProtectEnd();
+
+    if (!verified)
+    {
+        if (failCode == 4)
+        {
+            DBG("[-] DrvSecurity::VerifyAndApplyLeaseTicket: CardKey hash mismatch");
+            ExceptionReporter::Report("DrvSecurity::VerifyAndApplyLeaseTicket", STATUS_ACCESS_DENIED,
+                                      "Driver lease ticket CardKey binding mismatch");
+        }
+        else if (failCode == 5)
+        {
+            DBG("[-] DrvSecurity::VerifyAndApplyLeaseTicket: Lease ticket expired or clock skewed");
+            ExceptionReporter::Report("DrvSecurity::VerifyAndApplyLeaseTicket", STATUS_ACCESS_DENIED,
+                                      "Driver lease ticket outside valid time window");
+        }
+        else if (failCode == 6)
+        {
+            DBG("[-] DrvSecurity::VerifyAndApplyLeaseTicket: ECDSA-P256 signature verification failed");
+            ExceptionReporter::Report("DrvSecurity::VerifyAndApplyLeaseTicket", STATUS_ACCESS_DENIED,
+                                      "Driver lease ticket ECDSA signature invalid");
+        }
+        return FALSE;
+    }
+
+    DBG("[+] DrvSecurity::VerifyAndApplyLeaseTicket: Non-DMA lease verified (Duration=%u s)",
+        Ticket->DurationSec);
+    return TRUE;
 #endif
 }

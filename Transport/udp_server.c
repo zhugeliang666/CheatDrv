@@ -12,7 +12,7 @@ extern ULONG64 Transport_GetSessionCryptKey(VOID);
 static __forceinline VOID UdpNngFastCrypt(PUCHAR pbData, ULONG cbData, ULONG64 qwNonce)
 {
     ULONG64 cryptBase = Transport_GetSessionCryptKey();
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     if (cryptBase == 0)
     {
         cryptBase = 0x8899AABBCCDDEEFFULL;
@@ -333,6 +333,12 @@ static VOID UdpServer_WorkerThread(_In_ PVOID Context)
                 break;
             }
 
+#if ENABLE_AUTH
+            if (Transport_GetSessionCryptKey() == 0)
+            {
+                break;
+            }
+#endif
             PUCHAR pbPayload = g_UdpServer.pRecvBuf + cbRecvOffset + UDP_SERVER_HEADER_SIZE;
             UdpNngFastCrypt(pbPayload, cbPayload, qwReqNonce);
 

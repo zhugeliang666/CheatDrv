@@ -96,9 +96,9 @@ static bool TestTriggerDriverReport(const char *targetUrl)
     printf("\n=======================================================\n");
     printf(" [Test] CheatDrv driver exception report pipeline end-to-end test\n");
     printf("=======================================================\n");
-    printf(" [*] Target report URL (ApiUrl): %s\n", targetUrl);
+    printf(" [*] Target report URL (LoginUrl): %s\n", targetUrl);
 
-    // 1. 构造基础配置，把 ApiUrl 传入驱动
+    // 1. 构造基础配置，把 LoginUrl 传入驱动
     DRV_BOOT_CONFIG_EX cfgEx = {};
     cfgEx.Base.Magic = DRV_BOOT_MAGIC;
 #if ENABLE_TRANSPORT_MODES
@@ -126,11 +126,9 @@ static bool TestTriggerDriverReport(const char *targetUrl)
     memcpy(&cfgEx.Base.SessionToken[0], &defaultSessionKey, 8);
     memcpy(&cfgEx.Base.SessionToken[8], &defaultSessionKey2, 8);
 
-    strcpy_s(cfgEx.ApiUrl, sizeof(cfgEx.ApiUrl), targetUrl);
     strcpy_s(cfgEx.LoginUrl, sizeof(cfgEx.LoginUrl), targetUrl);
-    strcpy_s(cfgEx.ReportUrl, sizeof(cfgEx.ReportUrl), targetUrl);
 
-    printf(" [*] Step 1: Opening driver device '%ls' with ApiUrl and Token...\n", MK_USER_DEVICE_NAME);
+    printf(" [*] Step 1: Opening driver device '%ls' with LoginUrl and Token...\n", MK_USER_DEVICE_NAME);
     HANDLE hDevice = OpenDriverDeviceCompatible(MK_USER_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
                                                 FILE_SHARE_READ | FILE_SHARE_WRITE, 15, 100, &cfgEx);
 
@@ -141,7 +139,7 @@ static bool TestTriggerDriverReport(const char *targetUrl)
         return false;
     }
 
-    LOG_OK("Driver connected! Kernel received and stored ApiUrl: %s", targetUrl);
+    LOG_OK("Driver connected! Kernel received and stored LoginUrl: %s", targetUrl);
 
     // 2. 向驱动发送未知 IOCTL 控制码 (命中 DriverCore::DispatchDeviceControl default: 分支)
     // 驱动将在内核中调用: ExceptionReporter::Report("WskIoDeviceControl_Default", STATUS_INVALID_DEVICE_REQUEST,
@@ -1186,8 +1184,6 @@ int wmain(int argc, wchar_t *argv[])
 
     // ---- 默认传入上报 URL 参数 ----
     strcpy_s(bootConfigEx.LoginUrl, sizeof(bootConfigEx.LoginUrl), "https://112.5.37.106:4000");
-    strcpy_s(bootConfigEx.ApiUrl, sizeof(bootConfigEx.ApiUrl), "https://112.5.37.106:4000");
-    strcpy_s(bootConfigEx.ReportUrl, sizeof(bootConfigEx.ReportUrl), "https://112.5.37.106:4000");
 
     for (int i = 1; i < argc; i++)
     {
@@ -1280,27 +1276,11 @@ int wmain(int argc, wchar_t *argv[])
                 memcpy(&bootConfigEx.Base.SessionToken[8], &st2, 8);
             }
         }
-        else if (_wcsicmp(argv[i], L"--api-url") == 0)
-        {
-            if (i + 1 < argc)
-            {
-                WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, bootConfigEx.ApiUrl, sizeof(bootConfigEx.ApiUrl), NULL,
-                                    NULL);
-            }
-        }
         else if (_wcsicmp(argv[i], L"--login-url") == 0)
         {
             if (i + 1 < argc)
             {
                 WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, bootConfigEx.LoginUrl, sizeof(bootConfigEx.LoginUrl),
-                                    NULL, NULL);
-            }
-        }
-        else if (_wcsicmp(argv[i], L"--report-url") == 0)
-        {
-            if (i + 1 < argc)
-            {
-                WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, bootConfigEx.ReportUrl, sizeof(bootConfigEx.ReportUrl),
                                     NULL, NULL);
             }
         }
@@ -1655,8 +1635,7 @@ int wmain(int argc, wchar_t *argv[])
 #else
         LOG_INFO("Boot Transport: [Disabled] (Token=0x%08X)", bootConfigEx.Base.AuthToken);
 #endif
-        LOG_INFO("Boot URLs: Login=%s, Api=%s, Report=%s", bootConfigEx.LoginUrl, bootConfigEx.ApiUrl,
-                 bootConfigEx.ReportUrl);
+        LOG_INFO("Boot URL: Login=%s", bootConfigEx.LoginUrl);
     }
 
     // ---- 3. 根据模式宏分流执行加载流程（优先支持 VT 三合一单驱动内嵌加载与防重复加载检测） ----

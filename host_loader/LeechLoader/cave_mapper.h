@@ -53,7 +53,7 @@ static const uint64_t g_CaveStep  = 30;
 
 // Headless Physical Canary Constants
 #define DRV_CANARY_WINDOW_LOW   0x10000000ULL // 256MB
-#define DRV_CANARY_WINDOW_HIGH  0x20000000ULL // 512MB
+#define DRV_CANARY_WINDOW_HIGH  0x40000000ULL // 1GB
 #define DRV_WSK_CANARY_MAGIC    0x57534B5F4C4F4144ULL // "WSK_LOAD"
 
 #define DRV_CANARY_GUID_D1 0x57534B5FUL
@@ -625,12 +625,23 @@ static bool SectionMap_Cave(const std::vector<uint8_t>& rawBuf, MappedImage& out
     if (rawBuf.size() < sizeof(IMAGE_DOS_HEADER)) return false;
     auto* dos = PE_DOS_CAVE(rawBuf.data());
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    if (dos->e_lfanew >= (LONG)rawBuf.size() || dos->e_lfanew < 0) return false;
+    if (dos->e_lfanew < 0 || static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > rawBuf.size()) return false;
 
     auto* nt = PE_NT_CAVE(rawBuf.data());
     if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
     if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) {
         DBG("[CaveMapper] Error: Driver image is not x64 PE");
+        return false;
+    }
+    if (nt->OptionalHeader.SizeOfImage == 0 || nt->OptionalHeader.SizeOfImage < nt->OptionalHeader.SizeOfHeaders) {
+        DBG("[CaveMapper] Error: Invalid SizeOfImage/SizeOfHeaders");
+        return false;
+    }
+
+    size_t secTableOffset = static_cast<size_t>(dos->e_lfanew) + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader;
+    size_t secTableSize = static_cast<size_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (secTableOffset + secTableSize > rawBuf.size()) {
+        DBG("[CaveMapper] Error: Section headers exceed raw buffer");
         return false;
     }
 
@@ -645,13 +656,16 @@ static bool SectionMap_Cave(const std::vector<uint8_t>& rawBuf, MappedImage& out
 
     // Copy PE headers
     uint32_t hdrSize = nt->OptionalHeader.SizeOfHeaders;
-    memcpy(out.Image.data(), rawBuf.data(), (std::min)(hdrSize, (uint32_t)rawBuf.size()));
+    uint32_t copyHdrSize = (std::min)(hdrSize, (std::min)(out.SizeOfImage, static_cast<uint32_t>(rawBuf.size())));
+    memcpy(out.Image.data(), rawBuf.data(), copyHdrSize);
 
     // Copy sections
     auto* sec = PE_SECHDR_CAVE(nt);
     for (uint16_t i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
         if (!sec->VirtualAddress || !sec->SizeOfRawData) continue;
-        if (sec->PointerToRawData + sec->SizeOfRawData > rawBuf.size()) {
+        uint64_t rawEnd = static_cast<uint64_t>(sec->PointerToRawData) + static_cast<uint64_t>(sec->SizeOfRawData);
+        uint64_t virtEnd = static_cast<uint64_t>(sec->VirtualAddress) + static_cast<uint64_t>(sec->SizeOfRawData);
+        if (rawEnd > rawBuf.size() || virtEnd > out.SizeOfImage) {
             DBG("[CaveMapper] Section '%s' out of bounds", sec->Name);
             return false;
         }
@@ -678,13 +692,21 @@ static inline bool ApplyRelocation_Cave(MappedImage& img, uint64_t kernelBase)
     uint32_t relocRVA  = img.RelocDirRVA;
     uint32_t relocSize = img.RelocDirSize;
     if (!relocRVA || !relocSize) return true;
+    if (static_cast<uint64_t>(relocRVA) + static_cast<uint64_t>(relocSize) > img.Image.size()) {
+        DBG("[CaveMapper] Relocation directory out of bounds");
+        return false;
+    }
 
     uint8_t* reloc    = img.Image.data() + relocRVA;
     uint8_t* relocEnd = reloc + relocSize;
 
-    while (reloc < relocEnd) {
+    while (reloc + sizeof(IMAGE_BASE_RELOCATION) <= relocEnd) {
         auto* block = (IMAGE_BASE_RELOCATION*)reloc;
         if (!block->SizeOfBlock) break;
+        if (block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) || reloc + block->SizeOfBlock > relocEnd) {
+            DBG("[CaveMapper] Invalid relocation block size: %u", block->SizeOfBlock);
+            return false;
+        }
 
         uint32_t  count = (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / 2;
         uint16_t* entry = (uint16_t*)(reloc + sizeof(IMAGE_BASE_RELOCATION));
@@ -693,7 +715,12 @@ static inline bool ApplyRelocation_Cave(MappedImage& img, uint64_t kernelBase)
             uint16_t type   = entry[i] >> 12;
             uint16_t offset = entry[i] & 0xFFF;
             if (type == IMAGE_REL_BASED_DIR64) {
-                uint64_t* pAddr = (uint64_t*)(img.Image.data() + block->VirtualAddress + offset);
+                uint64_t targetOff = static_cast<uint64_t>(block->VirtualAddress) + static_cast<uint64_t>(offset);
+                if (targetOff + sizeof(uint64_t) > img.Image.size()) {
+                    DBG("[CaveMapper] Relocation target out of bounds: 0x%llX", targetOff);
+                    return false;
+                }
+                uint64_t* pAddr = (uint64_t*)(img.Image.data() + targetOff);
                 *pAddr += delta;
             }
         }
@@ -744,7 +771,8 @@ static bool FixIAT_Cave(HANDLE hDev, uint64_t cr3, uint64_t ntoskrnlBase, Mapped
             }
         }
 
-        auto* thunk    = (IMAGE_THUNK_DATA64*)(img.Image.data() + desc->OriginalFirstThunk);
+        uint32_t thunkRVA = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
+        auto* thunk    = (IMAGE_THUNK_DATA64*)(img.Image.data() + thunkRVA);
         auto* iatEntry = (uint64_t*)(img.Image.data() + desc->FirstThunk);
 
         for (; thunk->u1.AddressOfData; thunk++, iatEntry++) {
@@ -832,7 +860,7 @@ static uint64_t FindWhqlCodeCaveVA_Cave(HANDLE hDev, uint64_t cr3, uint64_t whql
             return candidateVA;
         }
     }
-    return candidateVA;
+    return 0;
 }
 
 static bool FindWhqlModuleInLdr_Cave(
@@ -1167,7 +1195,13 @@ inline bool MapDriverViaCave(
     ErasePEHeader_Cave(img);
 
     // 9. Lock user-mode buffer in physical RAM
-    VirtualLock(img.Image.data(), img.Image.size());
+    if (!VirtualLock(img.Image.data(), img.Image.size())) {
+        if (pFailReason) *pFailReason = "error.virtual_lock_failed";
+        DBG("[CaveMapper] VirtualLock failed: err=%lu", GetLastError());
+        CloseHandle(hDev);
+        VMProtectEnd();
+        return false;
+    }
     uint64_t userImageVA = (uint64_t)img.Image.data();
     DBG("[CaveMapper] Locked user image buffer: VA=0x%016llX (Size=%zu)", userImageVA, img.Image.size());
 

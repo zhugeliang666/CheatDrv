@@ -38,6 +38,9 @@ public:
 
 private:
     static bool PostToBackend(const std::string &plainText, const std::string &functionName, uint32_t statusCode, uint32_t timeoutMs);
+    static bool PostToBackendWithSnapshot(const std::string &plainText, const std::string &functionName, uint32_t statusCode, uint32_t timeoutMs,
+                                          const std::string &cardKey, const std::string &brandVer, const std::string &gameName,
+                                          const std::string &appVer, const std::string &loginUrl);
     static bool SendWinHttpPost(const std::string &url, const std::string &postData, uint32_t timeoutMs);
     static bool ShouldReport(uint64_t fingerprint, uint32_t intervalMs = 60000);
     static uint64_t ComputeFingerprint(const char *cardKey, const char *functionName, uint32_t status);

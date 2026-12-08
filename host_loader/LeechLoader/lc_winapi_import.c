@@ -21,16 +21,21 @@
     typedef _Ret(_Call *PLC_WINAPI_IMPORT_##_NameStr) _Args; \
     static _Ret _Call LcWinApiImport_##_NameStr _Args \
     { \
-        static PLC_WINAPI_IMPORT_##_NameStr pfn = NULL; \
-        if (!pfn) \
+        static PLC_WINAPI_IMPORT_##_NameStr volatile pfn = NULL; \
+        PLC_WINAPI_IMPORT_##_NameStr pResolved = (PLC_WINAPI_IMPORT_##_NameStr)InterlockedCompareExchangePointer((PVOID volatile *)&pfn, NULL, NULL); \
+        if (!pResolved) \
         { \
-            pfn = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByHashPure(_DllHash, _NameHash); \
-            if (!pfn) \
+            pResolved = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByHashPure(_DllHash, _NameHash); \
+            if (!pResolved) \
             { \
-                pfn = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByName(_DllStr, #_NameStr); \
+                pResolved = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByName(_DllStr, #_NameStr); \
+            } \
+            if (pResolved) \
+            { \
+                InterlockedCompareExchangePointer((PVOID volatile *)&pfn, (PVOID)pResolved, NULL); \
             } \
         } \
-        return pfn ? pfn _CallArgs : (_Ret)(_Fail); \
+        return pResolved ? pResolved _CallArgs : (_Ret)(_Fail); \
     } \
     PVOID __imp_##_NameStr = (PVOID)LcWinApiImport_##_NameStr;
 
@@ -40,18 +45,23 @@
     typedef VOID(_Call *PLC_WINAPI_IMPORT_##_NameStr) _Args; \
     static VOID _Call LcWinApiImport_##_NameStr _Args \
     { \
-        static PLC_WINAPI_IMPORT_##_NameStr pfn = NULL; \
-        if (!pfn) \
+        static PLC_WINAPI_IMPORT_##_NameStr volatile pfn = NULL; \
+        PLC_WINAPI_IMPORT_##_NameStr pResolved = (PLC_WINAPI_IMPORT_##_NameStr)InterlockedCompareExchangePointer((PVOID volatile *)&pfn, NULL, NULL); \
+        if (!pResolved) \
         { \
-            pfn = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByHashPure(_DllHash, _NameHash); \
-            if (!pfn) \
+            pResolved = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByHashPure(_DllHash, _NameHash); \
+            if (!pResolved) \
             { \
-                pfn = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByName(_DllStr, #_NameStr); \
+                pResolved = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByName(_DllStr, #_NameStr); \
+            } \
+            if (pResolved) \
+            { \
+                InterlockedCompareExchangePointer((PVOID volatile *)&pfn, (PVOID)pResolved, NULL); \
             } \
         } \
-        if (pfn) \
+        if (pResolved) \
         { \
-            pfn _CallArgs; \
+            pResolved _CallArgs; \
         } \
     } \
     PVOID __imp_##_NameStr = (PVOID)LcWinApiImport_##_NameStr;
@@ -62,16 +72,21 @@
     typedef _Ret(_Call *PLC_WINAPI_IMPORT_##_NameStr) _Args; \
     static _Ret _Call LcWinApiImport_##_NameStr _Args \
     { \
-        static PLC_WINAPI_IMPORT_##_NameStr pfn = NULL; \
-        if (!pfn) \
+        static PLC_WINAPI_IMPORT_##_NameStr volatile pfn = NULL; \
+        PLC_WINAPI_IMPORT_##_NameStr pResolved = (PLC_WINAPI_IMPORT_##_NameStr)InterlockedCompareExchangePointer((PVOID volatile *)&pfn, NULL, NULL); \
+        if (!pResolved) \
         { \
-            pfn = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByHashPure(_DllHash, _NameHash); \
-            if (!pfn) \
+            pResolved = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByHashPure(_DllHash, _NameHash); \
+            if (!pResolved) \
             { \
-                pfn = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByName(_DllStr, #_NameStr); \
+                pResolved = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByName(_DllStr, #_NameStr); \
+            } \
+            if (pResolved) \
+            { \
+                InterlockedCompareExchangePointer((PVOID volatile *)&pfn, (PVOID)pResolved, NULL); \
             } \
         } \
-        return pfn ? pfn _CallArgs : (_Ret)(_Fail); \
+        return pResolved ? pResolved _CallArgs : (_Ret)(_Fail); \
     } \
     PVOID __imp_##_NameStr = (PVOID)LcWinApiImport_##_NameStr; \
     _Ret _Call _NameStr _Args \
@@ -85,18 +100,23 @@
     typedef VOID(_Call *PLC_WINAPI_IMPORT_##_NameStr) _Args; \
     static VOID _Call LcWinApiImport_##_NameStr _Args \
     { \
-        static PLC_WINAPI_IMPORT_##_NameStr pfn = NULL; \
-        if (!pfn) \
+        static PLC_WINAPI_IMPORT_##_NameStr volatile pfn = NULL; \
+        PLC_WINAPI_IMPORT_##_NameStr pResolved = (PLC_WINAPI_IMPORT_##_NameStr)InterlockedCompareExchangePointer((PVOID volatile *)&pfn, NULL, NULL); \
+        if (!pResolved) \
         { \
-            pfn = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByHashPure(_DllHash, _NameHash); \
-            if (!pfn) \
+            pResolved = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByHashPure(_DllHash, _NameHash); \
+            if (!pResolved) \
             { \
-                pfn = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByName(_DllStr, #_NameStr); \
+                pResolved = (PLC_WINAPI_IMPORT_##_NameStr)LcWinApi_GetProcAddressByName(_DllStr, #_NameStr); \
+            } \
+            if (pResolved) \
+            { \
+                InterlockedCompareExchangePointer((PVOID volatile *)&pfn, (PVOID)pResolved, NULL); \
             } \
         } \
-        if (pfn) \
+        if (pResolved) \
         { \
-            pfn _CallArgs; \
+            pResolved _CallArgs; \
         } \
     } \
     PVOID __imp_##_NameStr = (PVOID)LcWinApiImport_##_NameStr; \

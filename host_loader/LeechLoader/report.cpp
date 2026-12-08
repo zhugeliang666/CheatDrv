@@ -19,6 +19,50 @@ typedef BOOL(WINAPI *pfnWinHttpCloseHandle)(HINTERNET);
 typedef BOOL(WINAPI *pfnWinHttpSetOption)(HINTERNET, DWORD, LPVOID, DWORD);
 typedef BOOL(WINAPI *pfnWinHttpSetTimeouts)(HINTERNET, int, int, int, int);
 typedef BOOL(WINAPI *pfnWinHttpCrackUrl)(LPCWSTR, DWORD, DWORD, LPURL_COMPONENTS);
+typedef BOOL(WINAPI *pfnWinHttpQueryHeaders)(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+
+static std::string UrlEncode(const std::string &value)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    std::string encoded;
+    encoded.reserve(value.size() * 3);
+    for (unsigned char c : value)
+    {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~')
+        {
+            encoded.push_back(static_cast<char>(c));
+        }
+        else
+        {
+            encoded.push_back('%');
+            encoded.push_back(hex[(c >> 4) & 0x0F]);
+            encoded.push_back(hex[c & 0x0F]);
+        }
+    }
+    return encoded;
+}
+
+struct ReportSnapshot
+{
+    std::string cardKey;
+    std::string brandVer;
+    std::string gameName;
+    std::string appVer;
+    std::string loginUrl;
+};
+
+static ReportSnapshot CaptureReportSnapshot()
+{
+    std::lock_guard<std::mutex> lock(gVarMutex);
+    ReportSnapshot snap;
+    snap.cardKey = !gVar.slogin_data.card_key.empty() ? gVar.slogin_data.card_key : "N/A";
+    snap.brandVer = !gVar.brand_version.empty() ? gVar.brand_version : "DEFAULT";
+    snap.gameName = !gVar.selected_game.empty() ? gVar.selected_game : "DEFAULT";
+    snap.appVer = !gVar.client_version.empty() ? gVar.client_version : (!gVar.curAppVersion.empty() ? gVar.curAppVersion : "1.0");
+    snap.loginUrl = !Environment::Current.login_url.empty() ? Environment::Current.login_url : gVar.login_url;
+    return snap;
+}
 
 // 去重频控表 (对齐 CheatDrv 16 槽循环指纹去重机制)
 #define REPORT_DEDUP_SLOTS 16
@@ -308,8 +352,9 @@ bool Reporter::SendWinHttpPost(const std::string &url, const std::string &postDa
     auto pSetOption = reinterpret_cast<pfnWinHttpSetOption>(GetProcAddress(hWinHttp, "WinHttpSetOption"));
     auto pSetTimeouts = reinterpret_cast<pfnWinHttpSetTimeouts>(GetProcAddress(hWinHttp, "WinHttpSetTimeouts"));
     auto pCrackUrl = reinterpret_cast<pfnWinHttpCrackUrl>(GetProcAddress(hWinHttp, "WinHttpCrackUrl"));
+    auto pQueryHeaders = reinterpret_cast<pfnWinHttpQueryHeaders>(GetProcAddress(hWinHttp, "WinHttpQueryHeaders"));
 
-    if (!pOpen || !pConnect || !pOpenRequest || !pSendRequest || !pReceiveResponse || !pCloseHandle || !pSetOption || !pSetTimeouts || !pCrackUrl)
+    if (!pOpen || !pConnect || !pOpenRequest || !pSendRequest || !pReceiveResponse || !pCloseHandle || !pSetOption || !pSetTimeouts || !pCrackUrl || !pQueryHeaders)
     {
         FreeLibrary(hWinHttp);
         return false;
@@ -361,6 +406,7 @@ bool Reporter::SendWinHttpPost(const std::string &url, const std::string &postDa
         return false;
     }
 
+#ifdef _DEBUG
     if (isHttps)
     {
         DWORD dwSecFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
@@ -369,6 +415,7 @@ bool Reporter::SendWinHttpPost(const std::string &url, const std::string &postDa
                            SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
         pSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &dwSecFlags, sizeof(dwSecFlags));
     }
+#endif
 
     LPCWSTR headers = L"Content-Type: application/x-www-form-urlencoded\r\n";
     BOOL sent = pSendRequest(hRequest, headers, static_cast<DWORD>(-1),
@@ -377,9 +424,19 @@ bool Reporter::SendWinHttpPost(const std::string &url, const std::string &postDa
                              static_cast<DWORD>(postData.size()), 0);
 
     BOOL received = FALSE;
+    DWORD httpStatus = 0;
     if (sent)
     {
         received = pReceiveResponse(hRequest, NULL);
+        if (received)
+        {
+            DWORD dwSize = sizeof(httpStatus);
+            if (!pQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                               WINHTTP_HEADER_NAME_BY_INDEX, &httpStatus, &dwSize, WINHTTP_NO_HEADER_INDEX))
+            {
+                httpStatus = 0;
+            }
+        }
     }
 
     pCloseHandle(hRequest);
@@ -387,35 +444,32 @@ bool Reporter::SendWinHttpPost(const std::string &url, const std::string &postDa
     pCloseHandle(hSession);
     FreeLibrary(hWinHttp);
 
-    bool result = (sent && received);
+    bool result = (sent && received && httpStatus >= 200 && httpStatus < 300);
     return result;
 }
 
-bool Reporter::PostToBackend(const std::string &plainText, const std::string &functionName, uint32_t statusCode, uint32_t timeoutMs)
+bool Reporter::PostToBackendWithSnapshot(const std::string &plainText, const std::string &functionName, uint32_t statusCode, uint32_t timeoutMs,
+                                         const std::string &cardKey, const std::string &brandVer, const std::string &gameName,
+                                         const std::string &appVer, const std::string &loginUrl)
 {
     try
     {
-        std::string cardKey = !gVar.slogin_data.card_key.empty() ? gVar.slogin_data.card_key : "N/A";
-        std::string brandVer = !gVar.brand_version.empty() ? gVar.brand_version : "DEFAULT";
-        std::string gameName = !gVar.selected_game.empty() ? gVar.selected_game : "DEFAULT";
-        std::string appVer = !gVar.client_version.empty() ? gVar.client_version : (!gVar.curAppVersion.empty() ? gVar.curAppVersion : "1.0");
-
         std::string hexStr = bytes::StrToHex(plainText);
         std::string encHex = EncryptDataHex(hexStr, REPORT_SECRET_KEY);
 
         char hexStatus[32] = {0};
         snprintf(hexStatus, sizeof(hexStatus), "0x%08X", statusCode);
 
-        std::string postData = "h=" + encHex +
-                               "&functionName=" + functionName +
-                               "&status=" + hexStatus +
-                               "&CardKey=" + cardKey +
-                               "&brand=" + brandVer +
-                               "&game=" + gameName +
-                               "&version=" + appVer +
-                               "&loaderVer=" + HOST_LOADER_VERSION;
+        std::string postData = "h=" + UrlEncode(encHex) +
+                               "&functionName=" + UrlEncode(functionName) +
+                               "&status=" + UrlEncode(hexStatus) +
+                               "&CardKey=" + UrlEncode(cardKey) +
+                               "&brand=" + UrlEncode(brandVer) +
+                               "&game=" + UrlEncode(gameName) +
+                               "&version=" + UrlEncode(appVer) +
+                               "&loaderVer=" + UrlEncode(HOST_LOADER_VERSION);
 
-        std::string baseUrl = Environment::Current.api_url;
+        std::string baseUrl = loginUrl;
         if (baseUrl.empty())
         {
             return false;
@@ -425,11 +479,14 @@ bool Reporter::PostToBackend(const std::string &plainText, const std::string &fu
         {
             baseUrl.pop_back();
         }
-        std::string targetUrl = baseUrl + "/api/tg";
+        constexpr const char *kTgPath = "/api/tg";
+        constexpr size_t kTgPathLen = 7;
+        std::string targetUrl = (baseUrl.size() >= kTgPathLen && baseUrl.compare(baseUrl.size() - kTgPathLen, kTgPathLen, kTgPath) == 0)
+            ? baseUrl
+            : (baseUrl + kTgPath);
 
         DBG("[Reporter] Posting exception to: %s (fn: %s, status: %s)", targetUrl.c_str(), functionName.c_str(), hexStatus);
-        bool ret = SendWinHttpPost(targetUrl, postData, timeoutMs);
-        return ret;
+        return SendWinHttpPost(targetUrl, postData, timeoutMs);
     }
     catch (...)
     {
@@ -437,52 +494,98 @@ bool Reporter::PostToBackend(const std::string &plainText, const std::string &fu
     }
 }
 
+bool Reporter::PostToBackend(const std::string &plainText, const std::string &functionName, uint32_t statusCode, uint32_t timeoutMs)
+{
+    ReportSnapshot snap = CaptureReportSnapshot();
+    return PostToBackendWithSnapshot(plainText, functionName, statusCode, timeoutMs,
+                                     snap.cardKey, snap.brandVer, snap.gameName, snap.appVer, snap.loginUrl);
+}
+
+static std::string EscapeHtml(const char *s)
+{
+    if (!s)
+    {
+        return "";
+    }
+    std::string out;
+    out.reserve(strlen(s) + 16);
+    for (const char *p = s; *p; ++p)
+    {
+        switch (*p)
+        {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        default: out.push_back(*p); break;
+        }
+    }
+    return out;
+}
+
+static std::string BuildReportCard(const char *gameName, const char *appVer, const char *brandVer,
+                                   const char *cardKey, const char *fn, uint32_t statusCode,
+                                   const char *statusDesc, const char *detail)
+{
+    char hexStatus[32] = {0};
+    snprintf(hexStatus, sizeof(hexStatus), "0x%08X", statusCode);
+
+    std::string card;
+    card.reserve(640);
+    card += "\xF0\x9F\x9A\xA8 【宿主加载器异常告警】\r\n"
+            "------------------------------------\r\n"
+            "\xF0\x9F\x8E\xAE 目标游戏：<code>";
+    card += EscapeHtml(gameName);
+    card += "</code> (v<code>";
+    card += EscapeHtml(appVer);
+    card += "</code>)\r\n"
+            "\xF0\x9F\x8F\xB7\xEF\xB8\x8F 客户端版本：<code>";
+    card += EscapeHtml(brandVer);
+    card += "</code>\r\n"
+            "\xF0\x9F\x93\xA6 加载器版本：<code>";
+    card += EscapeHtml(HOST_LOADER_VERSION);
+    card += "</code>\r\n"
+            "\xF0\x9F\x94\x91 用户卡密：<code>";
+    card += EscapeHtml(cardKey);
+    card += "</code>\r\n"
+            "\xF0\x9F\x93\x8D 触发例程：<code>";
+    card += EscapeHtml(fn);
+    card += "</code>\r\n"
+            "\xF0\x9F\x9B\x91 状态代码：<code>";
+    card += hexStatus;
+    card += "</code> (";
+    card += EscapeHtml(statusDesc);
+    card += ")\r\n"
+            "------------------------------------\r\n"
+            "\xF0\x9F\x93\x8B 诊断详情：\r\n"
+            "<pre><code class=\"language-text\">";
+    card += EscapeHtml(detail);
+    card += "</code></pre>";
+    return card;
+}
+
 void Reporter::Report(const char *functionName, uint32_t statusCode, const char *extraDetail)
 {
     const char *fn = functionName ? functionName : "UnknownRoutine";
-    const char *cardKey = !gVar.slogin_data.card_key.empty() ? gVar.slogin_data.card_key.c_str() : "N/A";
+    ReportSnapshot snap = CaptureReportSnapshot();
 
-    uint64_t fp = ComputeFingerprint(cardKey, fn, statusCode);
+    uint64_t fp = ComputeFingerprint(snap.cardKey.c_str(), fn, statusCode);
     if (!ShouldReport(fp, 60000))
     {
         return;
     }
 
-    std::string brandVer = !gVar.brand_version.empty() ? gVar.brand_version : "DEFAULT";
-    std::string gameName = !gVar.selected_game.empty() ? gVar.selected_game : "DEFAULT";
-    std::string appVer = !gVar.client_version.empty() ? gVar.client_version : (!gVar.curAppVersion.empty() ? gVar.curAppVersion : "1.0");
     const char *statusDesc = GetStatusSemantic(statusCode);
     const char *detail = (extraDetail && extraDetail[0] != '\0') ? extraDetail : "无详细错误描述";
 
-    // ★★★ 对齐 CheatDrv 驱动排版规范 ★★★
-    char plainData[1024] = {0};
-    snprintf(plainData, sizeof(plainData),
-             "\xF0\x9F\x9A\xA8 【宿主加载器异常告警】\r\n"
-             "------------------------------------\r\n"
-             "\xF0\x9F\x8E\xAE 目标游戏：%s (v%s)\r\n"
-             "\xF0\x9F\x8F\xB7\xEF\xB8\x8F 客户端版本：%s\r\n"
-             "\xF0\x9F\x93\xA6 加载器版本：%s\r\n"
-             "\xF0\x9F\x94\x91 用户卡密：%s\r\n"
-             "\xF0\x9F\x93\x8D 触发例程：%s\r\n"
-             "\xF0\x9F\x9B\x91 状态代码：0x%08X (%s)\r\n"
-             "------------------------------------\r\n"
-             "\xF0\x9F\x93\x8B 诊断详情：\r\n"
-             "%s",
-             gameName.c_str(), appVer.c_str(),
-             brandVer.c_str(),
-             HOST_LOADER_VERSION,
-             cardKey,
-             fn,
-             statusCode, statusDesc,
-             detail);
-
-    std::string formattedText = plainData;
+    std::string formattedText = BuildReportCard(snap.gameName.c_str(), snap.appVer.c_str(), snap.brandVer.c_str(),
+                                                snap.cardKey.c_str(), fn, statusCode, statusDesc, detail);
     std::string fnStr = fn;
 
     try
     {
-        std::thread([formattedText, fnStr, statusCode]() {
-            PostToBackend(formattedText, fnStr, statusCode, 5000);
+        std::thread([snap, formattedText, fnStr, statusCode]() {
+            PostToBackendWithSnapshot(formattedText, fnStr, statusCode, 5000,
+                                      snap.cardKey, snap.brandVer, snap.gameName, snap.appVer, snap.loginUrl);
         }).detach();
     }
     catch (...)
@@ -525,35 +628,15 @@ void Reporter::ReportFormat(const char *functionName, uint32_t statusCode, const
 void Reporter::ReportSync(const char *functionName, uint32_t statusCode, const char *extraDetail, uint32_t timeoutMs)
 {
     const char *fn = functionName ? functionName : "UnknownRoutine";
-    const char *cardKey = !gVar.slogin_data.card_key.empty() ? gVar.slogin_data.card_key.c_str() : "N/A";
-    std::string brandVer = !gVar.brand_version.empty() ? gVar.brand_version : "DEFAULT";
-    std::string gameName = !gVar.selected_game.empty() ? gVar.selected_game : "DEFAULT";
-    std::string appVer = !gVar.client_version.empty() ? gVar.client_version : (!gVar.curAppVersion.empty() ? gVar.curAppVersion : "1.0");
+    ReportSnapshot snap = CaptureReportSnapshot();
     const char *statusDesc = GetStatusSemantic(statusCode);
     const char *detail = (extraDetail && extraDetail[0] != '\0') ? extraDetail : "无详细错误描述";
 
-    char plainData[1024] = {0};
-    snprintf(plainData, sizeof(plainData),
-             "\xF0\x9F\x9A\xA8 【宿主加载器异常告警】\r\n"
-             "------------------------------------\r\n"
-             "\xF0\x9F\x8E\xAE 目标游戏：%s (v%s)\r\n"
-             "\xF0\x9F\x8F\xB7\xEF\xB8\x8F 客户端版本：%s\r\n"
-             "\xF0\x9F\x93\xA6 加载器版本：%s\r\n"
-             "\xF0\x9F\x94\x91 用户卡密：%s\r\n"
-             "\xF0\x9F\x93\x8D 触发例程：%s\r\n"
-             "\xF0\x9F\x9B\x91 状态代码：0x%08X (%s)\r\n"
-             "------------------------------------\r\n"
-             "\xF0\x9F\x93\x8B 诊断详情：\r\n"
-             "%s",
-             gameName.c_str(), appVer.c_str(),
-             brandVer.c_str(),
-             HOST_LOADER_VERSION,
-             cardKey,
-             fn,
-             statusCode, statusDesc,
-             detail);
+    std::string formattedText = BuildReportCard(snap.gameName.c_str(), snap.appVer.c_str(), snap.brandVer.c_str(),
+                                                snap.cardKey.c_str(), fn, statusCode, statusDesc, detail);
 
-    PostToBackend(plainData, fn, statusCode, timeoutMs);
+    PostToBackendWithSnapshot(formattedText, fn, statusCode, timeoutMs,
+                              snap.cardKey, snap.brandVer, snap.gameName, snap.appVer, snap.loginUrl);
 }
 
 extern "C" void HandleException(const char *functionName, const char *errorMessage)

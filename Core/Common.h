@@ -11,7 +11,7 @@
 // ============================================================================
 // 驱动版本号宏 (异常上报时自动附带此版本号，便于区分线上客户端加载的驱动构建版本)
 #ifndef MK_DRIVER_VERSION
-#define MK_DRIVER_VERSION "1.0.3"
+#define MK_DRIVER_VERSION "1.0.4"
 #endif
 #ifndef DRV_VERSION_STR
 #define DRV_VERSION_STR MK_DRIVER_VERSION
@@ -75,10 +75,8 @@
 #undef MK_ENABLE_MANUAL_MAP
 #define MK_ENABLE_MANUAL_MAP 1
 
-#undef NO_AUTH
-#define NO_AUTH 1
-#undef ENABLE_NO_AUTH
-#define ENABLE_NO_AUTH 1
+#undef ENABLE_AUTH
+#define ENABLE_AUTH 0
 
 #undef ENABLE_SECURITY_MONITOR
 #define ENABLE_SECURITY_MONITOR 0
@@ -95,13 +93,21 @@
 
 #endif
 // 13. VMProtect 虚拟机加固与突变代码保护开关 (VMProtect Ultra Protection):
-//     1 = 开启 VMP 加密（在关键鉴权、Token 解析/验证、状态不变量以及安全巡检调度函数挂载 VMProtectBeginUltra）
-//     0 = 彻底关闭 VMP 加密（宏展开为空操作，零外部符号导入，方便快速调试与反汇编对照）
+//     1 = 开启 VMP 加密（在关键鉴权、Token 解析/验证、状态不变量等函数挂载 VMProtectBeginUltra）
+//     0 = 彻底关闭 VMP 加密（Debug 模式默认关闭以保留源码调试能力，避免未加壳残留 VMProtectDDK64.sys）
 #ifndef ENABLE_VMP_PROTECTION
+#if defined(_DEBUG) || defined(DEBUG)
+#define ENABLE_VMP_PROTECTION 0
+#else
 #define ENABLE_VMP_PROTECTION 1
+#endif
+#endif
+#ifndef ENABLE_VMP_PROTECT
+#define ENABLE_VMP_PROTECT ENABLE_VMP_PROTECTION
 #endif
 #ifndef MK_ENABLE_VMP_PROTECTION
 #define MK_ENABLE_VMP_PROTECTION ENABLE_VMP_PROTECTION
+#endif
 
 // 10. 异常上报全局开关（1 = 开启 WSK/HTTPS 异常上报，0 = 编译期彻底剥离异常上报逻辑与调用点）
 #ifndef ENABLE_EXCEPTION_REPORTER
@@ -111,6 +117,7 @@
 #define ENABLE_EXCEPTION_REPORTER 1
 #endif
 #endif
+#ifndef MK_ENABLE_EXCEPTION_REPORTER
 #define MK_ENABLE_EXCEPTION_REPORTER ENABLE_EXCEPTION_REPORTER
 #endif
 
@@ -173,22 +180,11 @@
 #define MK_ENABLE_FAKE_LDR 0
 #endif
 
-// 8. 调试免认证与免删 Loader 开关宏 (NoAuth 开关):
-//    1 = 开启免认证模式 (跳过应用层 Token 验证、放行设备打开与协议交互、不粉碎/不删除 host_loader，便于单机开发调试)
-//    0 = 正式安全发布模式 (严格执行 Token 防伪验证并精准异步粉碎 host_loader)
-#ifndef NO_AUTH
-#define NO_AUTH 0
-#endif
-
-#ifndef ENABLE_NO_AUTH
-#define ENABLE_NO_AUTH NO_AUTH
-#endif
-
-#if defined(NOAUTH) && (NOAUTH)
-#undef NO_AUTH
-#define NO_AUTH 1
-#undef ENABLE_NO_AUTH
-#define ENABLE_NO_AUTH 1
+// 8. 驱动鉴权与防伪验证总开关 (ENABLE_AUTH):
+//    1 = 正式安全发布模式 (严格执行 Token/租约防伪验证并精准异步粉碎 host_loader)
+//    0 = 调试免认证模式 (跳过应用层 Token/租约验证、放行设备打开与协议交互、不粉碎/不删除 host_loader)
+#ifndef ENABLE_AUTH
+#define ENABLE_AUTH 1
 #endif
 
 // 9. 内核安全监控扫描线程/工作项开关宏 (Security Monitor):
@@ -286,6 +282,7 @@ typedef struct _DRV_WSK_CANARY
 #define DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP 0x00000001 // 允许驱动异步粉碎删除宿主 Loader 进程与文件
 #define DRV_BOOT_FLAG_DELETE_LOADER DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP
 #define DRV_BOOT_FLAG_ENABLE_VT 0x00000002
+#define DRV_BOOT_FLAG_EXTENDED_CONFIG 0x00000004
 
 #pragma pack(push, 1)
 typedef struct _DRV_BOOT_CONFIG
@@ -299,17 +296,31 @@ typedef struct _DRV_BOOT_CONFIG
     UCHAR SessionToken[16]; // 云端下发的随机鉴权熵 (扩展防伪校验)
 } DRV_BOOT_CONFIG, *PDRV_BOOT_CONFIG;
 
+#define DRV_LEASE_MAGIC 0x4C454153U // 'LEAS'
+
+typedef struct _DRV_LEASE_TICKET_DATA
+{
+    ULONG Magic;            // DRV_LEASE_MAGIC ('LEAS')
+    ULONG Version;          // 2
+    UCHAR CardKeyHash[16];
+    UCHAR HwidHash[16];
+    ULONGLONG IssueTs;
+    ULONG DurationSec;
+    ULONG Flags;
+    UCHAR SessionDrvKey[16];
+    UCHAR EcdsaSig[64];     // ECDSA-P256(r||s)
+} DRV_LEASE_TICKET_DATA, *PDRV_LEASE_TICKET_DATA;
+
 typedef struct _DRV_BOOT_CONFIG_EX
 {
     DRV_BOOT_CONFIG Base;
     WCHAR HostLoaderPath[260]; // 宿主加载器自身绝对路径 (供内核入口挂靠系统线程执行针对性粉碎删除)
-    CHAR ApiUrl[128];          // 业务 API 地址
-    CHAR LoginUrl[128];        // 鉴权 API 地址
-    CHAR ReportUrl[128];       // 上报 API 地址
+    CHAR LoginUrl[128];        // 鉴权/业务/上报统一 URL
     CHAR BrandVersion[32];     // 品牌版本
     CHAR SelectedGame[32];     // 所选游戏标识
     CHAR ClientVersion[32];    // 客户端版本
     CHAR CardKey[64];          // 卡密字符串
+    DRV_LEASE_TICKET_DATA LeaseTicket; // 服务端签发的非 DMA 模式短周期租约
 } DRV_BOOT_CONFIG_EX, *PDRV_BOOT_CONFIG_EX;
 
 typedef struct _DRV_BOOT_RESPONSE

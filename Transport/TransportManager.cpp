@@ -388,7 +388,7 @@ BOOLEAN TransportManager::IsUsbMode(VOID)
 }
 
 // Dynamic Session Crypt Key (Zero Hardcoded Static Key)
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
 static volatile ULONG64 g_SessionCryptKey = 0x8899AABBCCDDEEFFULL;
 #else
 static volatile ULONG64 g_SessionCryptKey = 0;

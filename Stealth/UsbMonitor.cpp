@@ -91,7 +91,6 @@ __declspec(noinline) ULONG UsbMonitor::CheckUsbHooks(VOID)
 
     __try
     {
-        VMProtectBeginUltra("UsbMonitor::CheckUsbHooks");
         do
         {
             if (!g_bAceDetected || g_AceModuleCount == 0)
@@ -211,7 +210,6 @@ __declspec(noinline) ULONG UsbMonitor::CheckUsbHooks(VOID)
                     "All monitored USB driver objects failed to open via ObReferenceObjectByName");
             }
         } while (FALSE);
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -247,7 +245,6 @@ __declspec(noinline) ULONG UsbMonitor::CheckUsbAttached(VOID)
 
     __try
     {
-        VMProtectBeginUltra("UsbMonitor::CheckUsbAttached");
         do
         {
             if (!g_bAceDetected || g_AceModuleCount == 0)
@@ -349,7 +346,6 @@ __declspec(noinline) ULONG UsbMonitor::CheckUsbAttached(VOID)
                 pDrvObj = NULL;
             }
         } while (FALSE);
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -380,7 +376,6 @@ __declspec(noinline) ULONG UsbMonitor::CheckUsbAttached(VOID)
 __declspec(noinline) ULONG UsbMonitor::ScanAll(VOID)
 {
     ULONG total = 0;
-    VMProtectBeginUltra("UsbMonitor::ScanAll");
     static ULONG s_usbScanRound = 0;
     s_usbScanRound++;
     s_UsbScanRoundReported = FALSE;
@@ -403,7 +398,6 @@ __declspec(noinline) ULONG UsbMonitor::ScanAll(VOID)
         }
     }
 
-    VMProtectEnd();
     return total;
 }
 

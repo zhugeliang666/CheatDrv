@@ -43,11 +43,16 @@ class DrvSecurity
     // 方案四：内核硬件断点自检 (DR0-DR7 审查)
     static BOOLEAN AuditHardwareBreakpoints();
 
-    // 方案五：双向动态心跳保活、挑战应答与超时阻断 (Mutual Challenge-Response Handshake)
-    static VOID RefreshHeartbeat();
+    // 方案五：双向挑战应答握手 (Mutual Challenge-Response Handshake)
     static VOID ResetChallengeState();
-    static BOOLEAN VerifyHeartbeatAlive();
     static ULONG64 ComputeChallengeResponse(ULONG64 qwChallenge, ULONG64 qwKey);
     static BOOLEAN VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse, ULONG64 *pqwDriverChallengeOut,
                                              ULONG64 *pqwDriverResponseOut);
+
+    // 方案六：非 DMA 模式服务端 ECDSA-P256 租约票据验签
+    static BOOLEAN VerifyAndApplyLeaseTicket(IN MACHENIKE_KERNEL_INTERFACE *UserVar,
+                                             IN const DRV_LEASE_TICKET_DATA *pTicket,
+                                             IN const CHAR *CardKey = NULL);
+    static BOOLEAN IsLeaseVerified();
+    static BOOLEAN IsLeaseAlive();
 };

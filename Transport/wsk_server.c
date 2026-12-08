@@ -567,7 +567,7 @@ static VOID WskNngFastCrypt(_Inout_updates_bytes_(cbData) PUCHAR pbData, _In_ UL
         return;
     }
     ULONG64 cryptBase = Transport_GetSessionCryptKey();
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     if (cryptBase == 0)
     {
         cryptBase = 0x8899AABBCCDDEEFFULL;
@@ -702,6 +702,10 @@ static VOID WskProcessClientSession(_In_ PMK_WSK_CLIENT pClient)
             ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[0], ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[1],
             ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[2], ((PUCHAR)&pClient->RemoteAddr.sin_addr.s_addr)[3],
             RtlUshortByteSwap(pClient->RemoteAddr.sin_port));
+#if ENABLE_AUTH
+        Status = STATUS_ACCESS_DENIED;
+        goto Cleanup;
+#endif
     }
 
     while (g_WskServer.fRunning && pClient->fActive)
@@ -853,6 +857,14 @@ static VOID WskProcessClientSession(_In_ PMK_WSK_CLIENT pClient)
                 // 处理大包单帧并发送
                 if (cbPayload > 8)
                 {
+#if ENABLE_AUTH
+                    if (Transport_GetSessionCryptKey() == 0)
+                    {
+                        UserVar->Func.ExFreePoolWithTag(pbLargeFrame, MK_WSK_POOL_TAG);
+                        Status = STATUS_ACCESS_DENIED;
+                        goto Cleanup;
+                    }
+#endif
                     ULONG64 qwNonce = *(PULONG64)(pbLargeFrame + 12);
                     PUCHAR pbRpcDataRaw = pbLargeFrame + 20;
                     ULONG cbRpcDataRaw = cbPayload - 8;
@@ -947,6 +959,13 @@ static VOID WskProcessClientSession(_In_ PMK_WSK_CLIENT pClient)
                 }
                 else
                 {
+#if ENABLE_AUTH
+                    if (Transport_GetSessionCryptKey() == 0)
+                    {
+                        Status = STATUS_ACCESS_DENIED;
+                        goto Cleanup;
+                    }
+#endif
                     ULONG64 qwNonce = *(PULONG64)pbPayloadRaw;
                     PUCHAR pbRpcDataRaw = pbPayloadRaw + 8;
                     ULONG cbRpcDataRaw = CurPayload - 8;

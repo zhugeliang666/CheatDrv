@@ -1,8 +1,11 @@
 ﻿#include "common.h"
 #include "protocol.h"
 #include "cave_mapper.h"
+#include <bcrypt.h>
 #include <random>
 #include <cstdarg>
+
+#pragma comment(lib, "bcrypt.lib")
 
 // ============================================================
 // 1. 字符串、编码与 Hex 工具函数
@@ -130,8 +133,7 @@ bool isHexString(const std::string &s)
 
 uint32_t Rand32()
 {
-    static std::random_device rd;
-    static std::mt19937 rng(rd());
+    static thread_local std::mt19937 rng{std::random_device{}()};
     uint32_t ret = std::uniform_int_distribution<uint32_t>(0, 0xFFFFFFFFu)(rng);
     return ret;
 }
@@ -164,48 +166,177 @@ std::string GenerateRandomHexKey(size_t hexLen)
     return key;
 }
 
+static bool DeriveAes256KeyFromStr(const std::string &key, uint8_t outKey[32])
+{
+    if (!outKey)
+        return false;
+
+    auto isHexStr = [](const std::string &s) -> bool {
+        for (unsigned char c : s)
+        {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                return false;
+        }
+        return !s.empty();
+    };
+
+    std::vector<uint8_t> raw;
+    if (!key.empty() && (key.size() % 2 == 0) && isHexStr(key))
+    {
+        raw = HexToBytes(key);
+    }
+    else
+    {
+        raw.assign(key.begin(), key.end());
+    }
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    bool ok = false;
+
+    if (BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
+    {
+        if (BCRYPT_SUCCESS(BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0)))
+        {
+            const uint8_t emptyDummy = 0;
+            PUCHAR pIn = raw.empty() ? const_cast<PUCHAR>(&emptyDummy) : raw.data();
+            ULONG inLen = static_cast<ULONG>(raw.size());
+            if (BCRYPT_SUCCESS(BCryptHashData(hHash, pIn, inLen, 0)) &&
+                BCRYPT_SUCCESS(BCryptFinishHash(hHash, outKey, 32, 0)))
+            {
+                ok = true;
+            }
+            BCryptDestroyHash(hHash);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+
+    if (!raw.empty())
+        SecureZeroMemory(raw.data(), raw.size());
+    return ok;
+}
+
+static std::vector<uint8_t> EncryptAes256GcmRaw(const uint8_t *plain, size_t plainLen, const std::string &key)
+{
+    uint8_t derivedKey[32] = {0};
+    if (!DeriveAes256KeyFromStr(key, derivedKey))
+        return {};
+
+    uint8_t nonce[12] = {0};
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, nonce, sizeof(nonce), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+    {
+        SecureZeroMemory(derivedKey, sizeof(derivedKey));
+        return {};
+    }
+
+    std::vector<uint8_t> out(2 + 12 + plainLen + 16, 0);
+    out[0] = 0xA2;
+    out[1] = 0x56;
+    memcpy(&out[2], nonce, 12);
+
+    uint8_t *pCipher = out.data() + 14;
+    uint8_t *pTag = out.data() + 14 + plainLen;
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    bool ok = false;
+
+    if (BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, nullptr, 0)))
+    {
+        if (BCRYPT_SUCCESS(BCryptSetProperty(hAlg, BCRYPT_CHAINING_MODE,
+                                             reinterpret_cast<PUCHAR>(const_cast<wchar_t *>(BCRYPT_CHAIN_MODE_GCM)),
+                                             sizeof(BCRYPT_CHAIN_MODE_GCM), 0)))
+        {
+            if (BCRYPT_SUCCESS(BCryptGenerateSymmetricKey(hAlg, &hKey, nullptr, 0, derivedKey, sizeof(derivedKey), 0)))
+            {
+                BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
+                BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
+                authInfo.pbNonce = nonce;
+                authInfo.cbNonce = sizeof(nonce);
+                authInfo.pbTag = pTag;
+                authInfo.cbTag = 16;
+
+                uint8_t dummy = 0;
+                PUCHAR pIn = (plain && plainLen > 0) ? const_cast<PUCHAR>(plain) : &dummy;
+                PUCHAR pOut = (plainLen > 0) ? pCipher : &dummy;
+                ULONG cbOut = 0;
+                if (BCRYPT_SUCCESS(BCryptEncrypt(hKey, pIn, static_cast<ULONG>(plainLen), &authInfo,
+                                                 nullptr, 0, pOut, static_cast<ULONG>(plainLen), &cbOut, 0)))
+                {
+                    ok = true;
+                }
+                BCryptDestroyKey(hKey);
+            }
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+
+    SecureZeroMemory(derivedKey, sizeof(derivedKey));
+    if (!ok)
+        return {};
+    return out;
+}
+
+static std::vector<uint8_t> DecryptAes256GcmRaw(const std::vector<uint8_t> &enc, const std::string &key)
+{
+    if (enc.size() < 30 || enc[0] != 0xA2 || enc[1] != 0x56)
+        return {};
+
+    uint8_t derivedKey[32] = {0};
+    if (!DeriveAes256KeyFromStr(key, derivedKey))
+        return {};
+
+    const size_t ctLen = enc.size() - 30;
+    uint8_t nonce[12];
+    uint8_t tag[16];
+    memcpy(nonce, &enc[2], 12);
+    memcpy(tag, &enc[14 + ctLen], 16);
+
+    std::vector<uint8_t> plain(ctLen);
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    bool ok = false;
+
+    if (BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, nullptr, 0)))
+    {
+        if (BCRYPT_SUCCESS(BCryptSetProperty(hAlg, BCRYPT_CHAINING_MODE,
+                                             reinterpret_cast<PUCHAR>(const_cast<wchar_t *>(BCRYPT_CHAIN_MODE_GCM)),
+                                             sizeof(BCRYPT_CHAIN_MODE_GCM), 0)))
+        {
+            if (BCRYPT_SUCCESS(BCryptGenerateSymmetricKey(hAlg, &hKey, nullptr, 0, derivedKey, sizeof(derivedKey), 0)))
+            {
+                BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
+                BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
+                authInfo.pbNonce = nonce;
+                authInfo.cbNonce = sizeof(nonce);
+                authInfo.pbTag = tag;
+                authInfo.cbTag = sizeof(tag);
+
+                uint8_t dummy = 0;
+                PUCHAR pIn = (ctLen > 0) ? const_cast<PUCHAR>(&enc[14]) : &dummy;
+                PUCHAR pOut = (ctLen > 0) ? plain.data() : &dummy;
+                ULONG cbOut = 0;
+                if (BCRYPT_SUCCESS(BCryptDecrypt(hKey, pIn, static_cast<ULONG>(ctLen), &authInfo,
+                                                 nullptr, 0, pOut, static_cast<ULONG>(ctLen), &cbOut, 0)))
+                {
+                    plain.resize(cbOut);
+                    ok = true;
+                }
+                BCryptDestroyKey(hKey);
+            }
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+
+    SecureZeroMemory(derivedKey, sizeof(derivedKey));
+    if (!ok)
+        return {};
+    return plain;
+}
+
 std::vector<uint8_t> EncryptDataRaw(const std::vector<uint8_t> &plain, std::string key)
 {
-    std::vector<uint8_t> Key = HexToBytes(key);
-    const size_t KeyLen = Key.size();
-    const size_t PlainLen = plain.size();
-
-    uint32_t A = Rand32();
-    uint32_t B = Rand32();
-    uint32_t AndValue = ~(A ^ B);
-
-    std::vector<uint8_t> out(8 + PlainLen);
-    memcpy(&out[0], &A, 4);
-    memcpy(&out[4], &B, 4);
-
-    uint8_t KeyTime[4];
-    memcpy(KeyTime, &B, 4);
-
-    uint8_t TimeKey[4];
-    for (int i = 0; i < 4; ++i)
-        TimeKey[i] = static_cast<uint8_t>(KeyTime[i] ^ static_cast<uint8_t>(AndValue));
-
-    uint8_t finalKeyXor = 0;
-    uint32_t currentIdx = 0;
-    for (size_t i = 0; i < KeyLen; ++i)
-    {
-        if (currentIdx >= 4) currentIdx = 0;
-        Key[i] ^= KeyTime[currentIdx];
-        finalKeyXor ^= Key[i];
-        currentIdx++;
-    }
-
-    const uint8_t *pPlain = plain.data();
-    uint8_t *pOut = &out[8];
-
-    for (size_t i = 0; i < PlainLen; ++i)
-    {
-        if (currentIdx >= 4) currentIdx = 0;
-        pOut[i] = pPlain[i] ^ TimeKey[currentIdx] ^ finalKeyXor;
-        currentIdx++;
-    }
-
-    return out;
+    return EncryptAes256GcmRaw(plain.data(), plain.size(), key);
 }
 
 std::string EncryptDataHex(const std::string &plainHex, std::string key)
@@ -218,47 +349,11 @@ std::string EncryptDataHex(const std::string &plainHex, std::string key)
 
 std::vector<uint8_t> DecryptDataRaw(const std::vector<uint8_t> &enc, std::string key)
 {
-    if (enc.size() < 8)
+    if (enc.size() >= 2 && enc[0] == 0xA2 && enc[1] == 0x56)
     {
-        return {};
+        return DecryptAes256GcmRaw(enc, key);
     }
-
-    uint32_t A, B;
-    memcpy(&A, &enc[0], 4);
-    memcpy(&B, &enc[4], 4);
-
-    uint32_t AndValue = ~(A ^ B);
-    uint8_t KeyTime[4];
-    memcpy(KeyTime, &B, 4);
-
-    uint8_t TimeKey[4];
-    for (int i = 0; i < 4; ++i)
-        TimeKey[i] = static_cast<uint8_t>(KeyTime[i] ^ static_cast<uint8_t>(AndValue));
-
-    std::vector<uint8_t> Key = HexToBytes(key);
-    const size_t KeyLen = Key.size();
-    uint8_t finalKeyXor = 0;
-
-    for (size_t i = 0; i < KeyLen; ++i)
-    {
-        Key[i] ^= KeyTime[i % 4];
-        finalKeyXor ^= Key[i];
-    }
-
-    uint32_t idx = static_cast<uint32_t>(KeyLen % 4);
-    const size_t ct_len = enc.size() - 8;
-    std::vector<uint8_t> plain(ct_len);
-
-    const uint8_t *pSrc = &enc[8];
-    uint8_t *pDst = &plain[0];
-
-    for (size_t i = 0; i < ct_len; ++i)
-    {
-        if (idx >= 4) idx = 0;
-        pDst[i] = pSrc[i] ^ finalKeyXor ^ TimeKey[idx++];
-    }
-
-    return plain;
+    return {};
 }
 
 std::string DecryptDataHex(const std::string &encHex, std::string key)
@@ -338,13 +433,27 @@ std::wstring WriteFileToDirectory(const std::wstring &targetDir, const std::wstr
         {
             return L"";
         }
+        bool writeOk = true;
         if (!data.empty())
         {
-            fwrite(data.data(), 1, data.size(), fp);
+            size_t written = fwrite(data.data(), 1, data.size(), fp);
+            if (written != data.size())
+            {
+                writeOk = false;
+            }
+        }
+        if (writeOk && fflush(fp) != 0)
+        {
+            writeOk = false;
         }
         fclose(fp);
-        std::wstring ret = fullPath.wstring();
-        return ret;
+        if (!writeOk)
+        {
+            std::error_code ec;
+            fs::remove(fullPath, ec);
+            return L"";
+        }
+        return fullPath.wstring();
     }
     catch (const std::exception &)
     {
@@ -355,6 +464,120 @@ std::wstring WriteFileToDirectory(const std::wstring &targetDir, const std::wstr
 // ============================================================
 // 4. 内核驱动服务部署与激活 (DeployKernelDriver)
 // ============================================================
+
+bool IsAuthenticIntelI225File(const std::wstring &filePath)
+{
+    if (filePath.empty())
+        return false;
+    DWORD attrs = GetFileAttributesW(filePath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return false;
+
+    HMODULE hVer = LoadLibraryW(L"version.dll");
+    if (!hVer)
+        return false;
+
+    typedef DWORD(WINAPI *fn_GetFileVersionInfoSizeW)(LPCWSTR, LPDWORD);
+    typedef BOOL(WINAPI *fn_GetFileVersionInfoW)(LPCWSTR, DWORD, DWORD, LPVOID);
+    typedef BOOL(WINAPI *fn_VerQueryValueW)(LPCVOID, LPCWSTR, LPVOID *, PUINT);
+
+    auto pGetSize = reinterpret_cast<fn_GetFileVersionInfoSizeW>(GetProcAddress(hVer, "GetFileVersionInfoSizeW"));
+    auto pGetInfo = reinterpret_cast<fn_GetFileVersionInfoW>(GetProcAddress(hVer, "GetFileVersionInfoW"));
+    auto pQuery = reinterpret_cast<fn_VerQueryValueW>(GetProcAddress(hVer, "VerQueryValueW"));
+
+    bool isIntel = false;
+    if (pGetSize && pGetInfo && pQuery)
+    {
+        DWORD dummy = 0;
+        DWORD verSize = pGetSize(filePath.c_str(), &dummy);
+        if (verSize > 0)
+        {
+            std::vector<uint8_t> verData(verSize);
+            if (pGetInfo(filePath.c_str(), 0, verSize, verData.data()))
+            {
+                struct LANGANDCODEPAGE { WORD wLanguage; WORD wCodePage; } *lpTranslate = nullptr;
+                UINT cbTranslate = 0;
+                if (pQuery(verData.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<LPVOID *>(&lpTranslate), &cbTranslate) &&
+                    lpTranslate && cbTranslate >= sizeof(LANGANDCODEPAGE))
+                {
+                    wchar_t subBlock[64] = {};
+                    swprintf_s(subBlock, L"\\StringFileInfo\\%04x%04x\\CompanyName", lpTranslate[0].wLanguage, lpTranslate[0].wCodePage);
+                    LPWSTR company = nullptr;
+                    UINT cbCompany = 0;
+                    if (pQuery(verData.data(), subBlock, reinterpret_cast<LPVOID *>(&company), &cbCompany) && company && cbCompany > 0)
+                    {
+                        std::wstring compLower(company);
+                        std::transform(compLower.begin(), compLower.end(), compLower.begin(), ::towlower);
+                        if (compLower.find(L"intel") != std::wstring::npos)
+                        {
+                            isIntel = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    FreeLibrary(hVer);
+    return isIntel;
+}
+
+bool IsAuthenticIntelI225Service()
+{
+    wchar_t sysDir[MAX_PATH] = {0};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring defaultPath = std::wstring(sysDir) + L"\\drivers\\" + DRIVER_SPOOF_FILENAME;
+    if (IsAuthenticIntelI225File(defaultPath))
+        return true;
+
+    SC_HANDLE hSCM = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hSCM)
+        return false;
+
+    bool authentic = false;
+    SC_HANDLE hService = OpenServiceW(hSCM, DRIVER_SPOOF_SERVICE_NAME, SERVICE_QUERY_CONFIG);
+    if (hService)
+    {
+        DWORD needed = 0;
+        QueryServiceConfigW(hService, nullptr, 0, &needed);
+        if (needed > 0)
+        {
+            std::vector<uint8_t> buf(needed);
+            auto *cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW *>(buf.data());
+            if (QueryServiceConfigW(hService, cfg, needed, &needed) && cfg->lpBinaryPathName)
+            {
+                std::wstring binPath = cfg->lpBinaryPathName;
+                std::wstring binLower = binPath;
+                std::transform(binLower.begin(), binLower.end(), binLower.begin(), ::towlower);
+                if (binLower.find(L"driverstore") != std::wstring::npos)
+                {
+                    authentic = true;
+                }
+                else
+                {
+                    if (binLower.rfind(L"\\systemroot\\", 0) == 0)
+                    {
+                        wchar_t winDir[MAX_PATH] = {0};
+                        GetWindowsDirectoryW(winDir, MAX_PATH);
+                        binPath = std::wstring(winDir) + L"\\" + binPath.substr(12);
+                    }
+                    else if (binLower.rfind(L"system32\\", 0) == 0)
+                    {
+                        wchar_t winDir[MAX_PATH] = {0};
+                        GetWindowsDirectoryW(winDir, MAX_PATH);
+                        binPath = std::wstring(winDir) + L"\\" + binPath;
+                    }
+                    if (IsAuthenticIntelI225File(binPath))
+                    {
+                        authentic = true;
+                    }
+                }
+            }
+        }
+        CloseServiceHandle(hService);
+    }
+    CloseServiceHandle(hSCM);
+    return authentic;
+}
 
 static void StopAndRemoveDriverService(const wchar_t *serviceName)
 {
@@ -518,16 +741,20 @@ bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode
     {
         // 先停止并移除可能残留的旧服务实例（防止上次激活已自毁 \Device\MsNetEndpoint 导致重试时 Error 3）
         StopAndRemoveDriverService(L"mswsk");
-        StopAndRemoveDriverService(DRIVER_SPOOF_SERVICE_NAME);
+        bool realIntelNic = IsAuthenticIntelI225Service();
+        if (!realIntelNic)
+        {
+            StopAndRemoveDriverService(DRIVER_SPOOF_SERVICE_NAME);
+        }
 
         // 模式 1 (正常加载)：优先释放核心驱动 i225v.sys；若宿主主板存在真实 Intel I225-V 网卡占用 i225v.sys，自动回退至 mswsk.sys
         std::wstring targetServiceName = DRIVER_SPOOF_SERVICE_NAME;
         std::wstring targetFileName = DRIVER_SPOOF_FILENAME;
         fs::path coreDriverPath = driverDir / targetFileName;
 
-        if (fs::exists(coreDriverPath) && IsFileInUseA(coreDriverPath.string()))
+        if (realIntelNic || (fs::exists(coreDriverPath) && IsFileInUseA(coreDriverPath.string())))
         {
-            DBG("[DriverDeploy] %ls is locked by active system driver (real Intel I225-V NIC), falling back to mswsk.sys",
+            DBG("[DriverDeploy] %ls is locked or belongs to authentic Intel I225-V NIC, falling back to mswsk.sys",
                 coreDriverPath.wstring().c_str());
             targetServiceName = L"mswsk";
             targetFileName = L"mswsk.sys";
@@ -535,17 +762,35 @@ bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode
         }
 
         DBG("[DriverDeploy] Mode 1 (NormalService): Writing core driver: %ls (size: %zu bytes)", coreDriverPath.wstring().c_str(), shellcode.size());
+        bool droppedCoreFile = false;
         if (!fs::exists(coreDriverPath) || !IsFileInUseA(coreDriverPath.string()))
         {
             try { fs::remove(coreDriverPath); } catch (...) {}
-            WriteFileToDirectory(driverDir.wstring(), targetFileName, shellcode);
+            std::wstring writtenPath = WriteFileToDirectory(driverDir.wstring(), targetFileName, shellcode);
+            if (writtenPath.empty())
+            {
+                SecureWipeContainer(shellcode);
+                failReason = "error.write_driver_failed";
+                DBG("[DriverDeploy] Mode 1: WriteFileToDirectory failed for %ls", targetFileName.c_str());
+                VMProtectEnd();
+                return false;
+            }
+            droppedCoreFile = true;
         }
 
         if (!LoadKernelDriverService(targetServiceName, coreDriverPath.wstring(), failReason))
         {
             SecureWipeContainer(shellcode);
             DBG("[DriverDeploy] Failed to load %ls service: %s", targetServiceName.c_str(), failReason.c_str());
-            // Unified reporting at ProcessDriverStart
+            if (targetServiceName != DRIVER_SPOOF_SERVICE_NAME || !IsAuthenticIntelI225Service())
+            {
+                StopAndRemoveDriverService(targetServiceName.c_str());
+            }
+            if (droppedCoreFile)
+            {
+                std::error_code ec;
+                fs::remove(coreDriverPath, ec);
+            }
             VMProtectEnd();
             return false;
         }
@@ -558,9 +803,9 @@ bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode
         std::vector<uint8_t> shellcode_driver = HexToBytes(gVar.leech_driver_shellcode_hex);
         if (shellcode_driver.empty())
         {
+            SecureWipeContainer(shellcode);
             failReason = "error.restart_host_and_program";
             DBG("[DriverDeploy] White driver payload is empty for Mode %d!", driverMode);
-            // Unified reporting at ProcessDriverStart
             VMProtectEnd();
             return false;
         }
@@ -568,16 +813,34 @@ bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode
         // 仅释放并加载 Machenike.sys 白驱动
         fs::path whiteDriverPath = driverDir / L"Machenike.sys";
         DBG("[DriverDeploy] Mode %d (MemoryMapped): Writing white driver only: %ls (size: %zu bytes)", driverMode, whiteDriverPath.wstring().c_str(), shellcode_driver.size());
+        bool droppedWhiteFile = false;
         if (!fs::exists(whiteDriverPath) || !IsFileInUseA(whiteDriverPath.string()))
         {
             try { fs::remove(whiteDriverPath); } catch (...) {}
-            WriteFileToDirectory(driverDir.wstring(), L"Machenike.sys", shellcode_driver);
+            std::wstring writtenPath = WriteFileToDirectory(driverDir.wstring(), L"Machenike.sys", shellcode_driver);
+            if (writtenPath.empty())
+            {
+                SecureWipeContainer(shellcode);
+                SecureWipeContainer(shellcode_driver);
+                failReason = "error.write_driver_failed";
+                DBG("[DriverDeploy] Mode %d: WriteFileToDirectory failed for Machenike.sys", driverMode);
+                VMProtectEnd();
+                return false;
+            }
+            droppedWhiteFile = true;
         }
 
         if (!LoadKernelDriverService(L"Machenike", whiteDriverPath.wstring(), failReason))
         {
+            SecureWipeContainer(shellcode);
+            SecureWipeContainer(shellcode_driver);
             DBG("[DriverDeploy] Failed to load Machenike service: %s", failReason.c_str());
-            // Unified reporting at ProcessDriverStart
+            StopAndRemoveDriverService(L"Machenike");
+            if (droppedWhiteFile)
+            {
+                std::error_code ec;
+                fs::remove(whiteDriverPath, ec);
+            }
             VMProtectEnd();
             return false;
         }
@@ -588,7 +851,8 @@ bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode
         DRV_BOOT_CONFIG bootConfig = {};
         bootConfig.Magic = DRV_BOOT_CONFIG_MAGIC;
         bootConfig.TransportMode = (connectMode == DRV_TRANSPORT_RAW_ETH) ? DRV_TRANSPORT_RAW_ETH : ((connectMode == DRV_TRANSPORT_USB) ? DRV_TRANSPORT_USB : ((connectMode == DRV_TRANSPORT_UDP) ? DRV_TRANSPORT_UDP : DRV_TRANSPORT_TCP));
-        bootConfig.Port = port;
+        uint16_t defaultPort = (bootConfig.TransportMode == DRV_TRANSPORT_UDP) ? MK_UDP_SERVER_DEFAULT_PORT : MK_WSK_DEFAULT_PORT;
+        bootConfig.Port = (port > 0) ? port : defaultPort;
         bootConfig.AuthToken = 0;
         bootConfig.Flags = gVar.enable_delete_loader ? DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP : 0;
         if (token)
@@ -605,7 +869,12 @@ bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode
             SecureWipeContainer(shellcode);
             SecureWipeContainer(shellcode_driver);
             DBG("[DriverDeploy] Mode %d: MapDriverViaCave failed! Reason: %s", driverMode, failReason.c_str());
-            // Unified reporting at ProcessDriverStart
+            StopAndRemoveDriverService(L"Machenike");
+            if (droppedWhiteFile)
+            {
+                std::error_code ec;
+                fs::remove(whiteDriverPath, ec);
+            }
             VMProtectEnd();
             return false;
         }
@@ -640,43 +909,6 @@ bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode
         v1 ^= v2;                                                                                                      \
         v2 = ROTL64(v2, 32);                                                                                           \
     } while (0)
-
-uint64_t CalculateExpectedDriverSignature(const uint8_t token[16])
-{
-    volatile uint64_t maskA = 0x55AA55AA55AA55AAULL;
-    volatile uint64_t maskB = 0xAA55AA55AA55AA55ULL;
-    uint64_t k0 = 0x72446C656E72654BULL ^ maskA;
-    uint64_t k1 = 0x79654B6874754176ULL ^ maskB;
-    k0 ^= maskA;
-    k1 ^= maskB;
-    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
-    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
-    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
-    uint64_t v3 = 0x7465646279746573ULL ^ k1;
-    RtlSecureZeroMemory(&k0, sizeof(k0));
-    RtlSecureZeroMemory(&k1, sizeof(k1));
-    const uint8_t *end = token + 16;
-    uint64_t m = 0;
-    for (const uint8_t *p = token; p != end; p += 8)
-    {
-        m = *(const uint64_t *)(p);
-        v3 ^= m;
-        SIPROUND;
-        SIPROUND;
-        v0 ^= m;
-    }
-    uint64_t b = ((uint64_t)16) << 56;
-    v3 ^= b;
-    SIPROUND;
-    SIPROUND;
-    v0 ^= b;
-    v2 ^= 0xff;
-    SIPROUND;
-    SIPROUND;
-    SIPROUND;
-    SIPROUND;
-    return v0 ^ v1 ^ v2 ^ v3;
-}
 
 static inline uint64_t SipHash24_Loader(const uint8_t key[16], const uint8_t *msg, size_t msgLen)
 {
@@ -716,17 +948,13 @@ static inline uint64_t SipHash24_Loader(const uint8_t key[16], const uint8_t *ms
 // 计算用于通过驱动 MachenikeDispatchCreate 动态鉴权的 Token（对齐 drv/Main.cpp MachenikeCalcToken）
 static inline uint32_t CalcDeviceToken(uint64_t counter, uint32_t pid)
 {
-    static const uint8_t s_SipHashKey[16] = {
-        0x21, 0x7A, 0xA9, 0x3C, 0x10, 0x55, 0xD2, 0x6F,
-        0x9B, 0x4E, 0x01, 0x88, 0xC7, 0x33, 0xFA, 0x90
-    };
     static const uint32_t s_Salt4 = 0x4D43484EU; // 'MCHN'
 
     uint8_t msg[16] = {};
     memcpy(msg, &counter, 8);
     memcpy(msg + 8, &pid, 4);
     memcpy(msg + 12, &s_Salt4, 4);
-    uint64_t h = SipHash24_Loader(s_SipHashKey, msg, sizeof(msg));
+    uint64_t h = SipHash24_Loader(WHQL_SIPHASH_KEY, msg, sizeof(msg));
     return (uint32_t)(h ^ (h >> 32));
 }
 
@@ -767,11 +995,7 @@ static uint32_t Host_CalcAdler32(const uint8_t *data, size_t len)
 
 static void SetupUserPayloadAnchor(uint32_t devToken, const DRV_BOOT_CONFIG_EX &cfgEx)
 {
-    static const uint8_t s_SipHashKey[16] = {
-        0x21, 0x7A, 0xA9, 0x3C, 0x10, 0x55, 0xD2, 0x6F,
-        0x9B, 0x4E, 0x01, 0x88, 0xC7, 0x33, 0xFA, 0x90
-    };
-    g_UserAnchor.Tag0 = SipHash24_Loader(s_SipHashKey, (const uint8_t *)&devToken, sizeof(devToken));
+    g_UserAnchor.Tag0 = SipHash24_Loader(WHQL_SIPHASH_KEY, (const uint8_t *)&devToken, sizeof(devToken));
     g_UserAnchor.Tag1 = ~g_UserAnchor.Tag0 ^ 0xA5A5A5A55A5A5A5AULL;
     g_UserAnchor.Nonce = (uint32_t)__rdtsc();
     g_UserAnchor.CipherLen = sizeof(DRV_BOOT_CONFIG_EX);
@@ -779,7 +1003,7 @@ static void SetupUserPayloadAnchor(uint32_t devToken, const DRV_BOOT_CONFIG_EX &
     g_UserAnchor.Reserved = 0;
 
     uint8_t key[24];
-    memcpy(&key[0], s_SipHashKey, 16);
+    memcpy(&key[0], WHQL_SIPHASH_KEY, 16);
     memcpy(&key[16], &devToken, 4);
     memcpy(&key[20], &g_UserAnchor.Nonce, 4);
 
@@ -787,9 +1011,14 @@ static void SetupUserPayloadAnchor(uint32_t devToken, const DRV_BOOT_CONFIG_EX &
     Host_Rc4Crypt(g_UserAnchor.CipherData, sizeof(DRV_BOOT_CONFIG_EX), key, sizeof(key));
 }
 
-bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int port, const uint8_t token[16], uint16_t &outPort)
+bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int port, const uint8_t token[16], uint16_t &outPort, const DRV_LEASE_TICKET_DATA *leaseTicket)
 {
     VMProtectBeginUltra("VerifyAndActivateDriver");
+    struct AnchorWiper
+    {
+        ~AnchorWiper() { RtlSecureZeroMemory(&g_UserAnchor, sizeof(g_UserAnchor)); }
+    } anchorWiper;
+
     DBG("[DriverActivation] Connecting to device \\\\.\\MsNetEndpoint (transportMode=%d, port=%d)...", transportMode, port);
     HANDLE hDevice = INVALID_HANDLE_VALUE;
     uint32_t pid = GetCurrentProcessId();
@@ -797,33 +1026,19 @@ bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int por
     DRV_BOOT_CONFIG_EX cfgEx = {};
     cfgEx.Base.Magic = DRV_BOOT_CONFIG_MAGIC;
     cfgEx.Base.TransportMode = (transportMode >= 2 && transportMode <= 5) ? (uint32_t)transportMode : DRV_TRANSPORT_TCP; // 默认 2: WSK_TCP
-    cfgEx.Base.Port = (uint16_t)port;
+    uint16_t defaultPort = (cfgEx.Base.TransportMode == DRV_TRANSPORT_UDP) ? MK_UDP_SERVER_DEFAULT_PORT : MK_WSK_DEFAULT_PORT;
+    uint16_t resolvedPort = (port > 0) ? static_cast<uint16_t>(port) : defaultPort;
+    cfgEx.Base.Port = resolvedPort;
     cfgEx.Base.Flags = gVar.enable_delete_loader ? DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP : 0;
     if (token)
     {
         memcpy(cfgEx.Base.SessionToken, token, 16);
     }
     GetModuleFileNameW(NULL, cfgEx.HostLoaderPath, 260);
-    if (!gVar.api_url.empty())
-        strncpy_s(cfgEx.ApiUrl, gVar.api_url.c_str(), _TRUNCATE);
-    else if (!Environment::Current.api.empty())
-        strncpy_s(cfgEx.ApiUrl, Environment::Current.api.c_str(), _TRUNCATE);
-    else
-        strncpy_s(cfgEx.ApiUrl, "https://112.5.37.106:1234", _TRUNCATE);
-
     if (!gVar.login_url.empty())
         strncpy_s(cfgEx.LoginUrl, gVar.login_url.c_str(), _TRUNCATE);
     else if (!Environment::Current.login_url.empty())
         strncpy_s(cfgEx.LoginUrl, Environment::Current.login_url.c_str(), _TRUNCATE);
-    else
-        strncpy_s(cfgEx.LoginUrl, "https://112.5.37.106:1234", _TRUNCATE);
-
-    if (!gVar.report_url.empty())
-        strncpy_s(cfgEx.ReportUrl, gVar.report_url.c_str(), _TRUNCATE);
-    else if (!Environment::Current.report.empty())
-        strncpy_s(cfgEx.ReportUrl, Environment::Current.report.c_str(), _TRUNCATE);
-    else
-        strncpy_s(cfgEx.ReportUrl, "https://112.5.37.106:1236", _TRUNCATE);
 
     if (!gVar.brand_version.empty())
         strncpy_s(cfgEx.BrandVersion, gVar.brand_version.c_str(), _TRUNCATE);
@@ -833,6 +1048,12 @@ bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int por
         strncpy_s(cfgEx.ClientVersion, gVar.client_version.c_str(), _TRUNCATE);
     if (!gVar.slogin_data.card_key.empty())
         strncpy_s(cfgEx.CardKey, gVar.slogin_data.card_key.c_str(), _TRUNCATE);
+
+    if (leaseTicket && leaseTicket->Magic == DRV_LEASE_MAGIC)
+    {
+        cfgEx.LeaseTicket = *leaseTicket;
+        cfgEx.Base.Flags |= DRV_BOOT_FLAG_EXTENDED_CONFIG;
+    }
 
     // 1. 根据系统时间计算动态 Token，并建立加密用户态内存锚点（单次打开：内核 ValidateToken 已自带 ±1 容差，禁止循环重试多次打开驱动）
     FILETIME ft;
@@ -877,7 +1098,10 @@ bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int por
     if (hDevice == INVALID_HANDLE_VALUE)
     {
         DBG("[DriverActivation] Failed to open \\\\.\\MsNetEndpoint with token, GetLastError=%lu -> stopping & removing driver service", lastErr);
-        StopAndRemoveDriverService(DRIVER_SPOOF_SERVICE_NAME);
+        if (!IsAuthenticIntelI225Service())
+        {
+            StopAndRemoveDriverService(DRIVER_SPOOF_SERVICE_NAME);
+        }
         StopAndRemoveDriverService(L"mswsk");
         failReason = "OpenDevice Failed: " + std::to_string(lastErr);
         VMProtectEnd();
@@ -885,7 +1109,7 @@ bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int por
     }
 
     CloseHandle(hDevice);
-    outPort = (port > 0) ? (uint16_t)port : 44560;
+    outPort = resolvedPort;
     DBG("[DriverActivation] Driver transport layer activated via CreateFile memory anchor! BoundPort: %u", outPort);
     VMProtectEnd();
     return true;
@@ -895,57 +1119,41 @@ bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int por
 // 5. 控制台日志与界面高亮
 // ============================================================
 
-static void SetColor(WORD color)
+static void PrintColoredTag(const char *tag, WORD color)
 {
-    SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), color);
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info))
+    {
+        WORD old = info.wAttributes;
+        SetConsoleTextAttribute(h, color);
+        std::cout << tag;
+        SetConsoleTextAttribute(h, old);
+    }
+    else
+    {
+        std::cout << tag;
+    }
 }
 
 static void PrintErrorTag()
 {
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    GetConsoleScreenBufferInfo(h, &info);
-    WORD old = info.wAttributes;
-    WORD color = BACKGROUND_RED | BACKGROUND_INTENSITY | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
-    SetColor(color);
-    std::cout << "[ERROR]";
-    SetColor(old);
+    PrintColoredTag("[ERROR]", BACKGROUND_RED | BACKGROUND_INTENSITY | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
 }
 
 static void PrintInfoTag()
 {
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    GetConsoleScreenBufferInfo(h, &info);
-    WORD old = info.wAttributes;
-    WORD color = BACKGROUND_BLUE | BACKGROUND_INTENSITY | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
-    SetColor(color);
-    std::cout << "[INFO]";
-    SetColor(old);
+    PrintColoredTag("[INFO]", BACKGROUND_BLUE | BACKGROUND_INTENSITY | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
 }
 
 static void PrintSuccessTag()
 {
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    GetConsoleScreenBufferInfo(h, &info);
-    WORD old = info.wAttributes;
-    WORD color = BACKGROUND_GREEN | BACKGROUND_INTENSITY | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
-    SetColor(color);
-    std::cout << "[SUCCESS]";
-    SetColor(old);
+    PrintColoredTag("[SUCCESS]", BACKGROUND_GREEN | BACKGROUND_INTENSITY | FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
 }
 
 static void PrintDebugTag()
 {
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    GetConsoleScreenBufferInfo(h, &info);
-    WORD old = info.wAttributes;
-    WORD color = FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY; // 亮青色
-    SetColor(color);
-    std::cout << "[DEBUG]";
-    SetColor(old);
+    PrintColoredTag("[DEBUG]", FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
 }
 
 std::string getCurrentTime()
@@ -965,6 +1173,9 @@ std::string getCurrentTime()
 
 void ConsoleLog(std::string text, ULONG level)
 {
+    static std::mutex s_consoleMutex;
+    std::lock_guard<std::mutex> lock(s_consoleMutex);
+
     static bool consoleInitialized = false;
     if (!consoleInitialized)
     {

@@ -97,9 +97,7 @@ struct HSTV_LOGIN_REQ {
     uint16_t ConnectPort;    // 通信端口
     uint8_t  DriverMode;     // 驱动模式 (1=正常服务加载, 2=白驱动PTE内存映射)
     uint8_t  Reserved[9];    // 保留对齐
-    char     ApiUrl[128];    // 业务 API 地址
-    char     LoginUrl[128];  // 登录/鉴权 API 地址
-    char     ReportUrl[128]; // 日志风控上报地址
+    char     LoginUrl[128];  // 登录/鉴权/业务/上报统一 URL
 };
 
 // 6.2 解密 DLL 校验请求包 (CMD_DECRYPT_DLL_CHECK_REQ)
@@ -131,6 +129,21 @@ struct HSTV_DRIVER_DATA_REQ {
     uint32_t PayloadCRC32;      // 聚合负载流的 CRC32 强校验
 };
 
+#define DRV_LEASE_MAGIC 0x4C454153U // 'LEAS'
+
+struct DRV_LEASE_TICKET_DATA {
+    uint32_t Magic;            // DRV_LEASE_MAGIC ('LEAS')
+    uint32_t Version;          // 2
+    uint8_t  CardKeyHash[16];
+    uint8_t  HwidHash[16];
+    uint64_t IssueTs;
+    uint32_t DurationSec;
+    uint32_t Flags;
+    uint8_t  SessionDrvKey[16];
+    uint8_t  EcdsaSig[64];     // ECDSA-P256(r||s)
+};
+static_assert(sizeof(DRV_LEASE_TICKET_DATA) == 136, "DRV_LEASE_TICKET_DATA must be 136 bytes");
+
 // 8.1 结构化二进制指令帧：双机服务加载启动请求包 (控制端 B -> 宿主端 host_loader，步骤 2)
 struct HSTV_DRIVER_START_REQ {
     uint32_t Magic;             // 0x56545348 ('HSTV')
@@ -138,11 +151,11 @@ struct HSTV_DRIVER_START_REQ {
     uint8_t  ConnectMode;       // 2=WSK_TCP, 3=WSK_UDP, 4=USB_BULK
     uint8_t  DriverMode;        // 1=正常服务加载, 2=白驱动PTE内存映射
     uint8_t  SessionToken[16];  // 云端下发的随机鉴权熵
-    char     ApiUrl[128];       // 业务 API 地址
-    char     LoginUrl[128];     // 登录/鉴权 API 地址
-    char     ReportUrl[128];    // 日志风控上报地址
+    char     LoginUrl[128];     // 登录/鉴权/业务/上报统一 URL
     char     CardKey[64];       // 卡密字符串
+    DRV_LEASE_TICKET_DATA LeaseTicket; // 服务端签发的非 DMA 模式短周期租约
 };
+static_assert(sizeof(HSTV_DRIVER_START_REQ) == 352, "HSTV_DRIVER_START_REQ must be 352 bytes");
 
 // 9. 结构化二进制指令帧：驱动就绪回执包 (宿主端 host_loader -> 控制端 B)
 struct HSTV_CMD_DRIVER_INIT_ACK {
@@ -164,6 +177,10 @@ struct HSTV_CMD_DRIVER_INIT_ACK {
 // 启动特性开关位掩码 (DRV_BOOT_CONFIG.Flags)
 #define DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP 0x00000001 // 允许驱动异步粉碎删除宿主 Loader 进程与文件
 #define DRV_BOOT_FLAG_DELETE_LOADER              DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP
+#define DRV_BOOT_FLAG_EXTENDED_CONFIG            0x00000004 // 扩展配置启用标志
+
+#define MK_WSK_DEFAULT_PORT        10001
+#define MK_UDP_SERVER_DEFAULT_PORT 10003
 
 struct DRV_BOOT_CONFIG {
     uint32_t Magic;            // DRV_BOOT_CONFIG_MAGIC ('WSKC')
@@ -178,14 +195,14 @@ struct DRV_BOOT_CONFIG {
 struct DRV_BOOT_CONFIG_EX {
     DRV_BOOT_CONFIG Base;
     wchar_t HostLoaderPath[260]; // 宿主加载器自身绝对路径
-    char    ApiUrl[128];         // 业务 API 地址
-    char    LoginUrl[128];       // 鉴权 API 地址
-    char    ReportUrl[128];      // 上报 API 地址
+    char    LoginUrl[128];       // 鉴权/业务/上报统一 URL
     char    BrandVersion[32];    // 品牌版本
     char    SelectedGame[32];    // 所选游戏标识
     char    ClientVersion[32];   // 客户端版本
     char    CardKey[64];         // 卡密字符串
+    DRV_LEASE_TICKET_DATA LeaseTicket; // 服务端签发的非 DMA 模式短周期租约
 };
+static_assert(sizeof(DRV_BOOT_CONFIG_EX) == 980, "DRV_BOOT_CONFIG_EX must be 980 bytes");
 
 
 

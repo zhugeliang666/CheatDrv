@@ -256,7 +256,6 @@ static ULONG_PTR EtwMon_ScanFunctionForTable(ULONG_PTR fnAddr, ULONG_PTR kBase, 
 __declspec(noinline) static ULONG_PTR EtwMon_LocateGuidHashTable(PULONG pOutStride, PULONG pOutLists)
 {
     ULONG_PTR foundTable = 0;
-    VMProtectBeginUltra("EtwMonitor::LocateGuidHashTable");
     do
     {
         if (!g_pEtwMonUserVar || g_pEtwMonUserVar->KernelBase.QuadPart == 0)
@@ -378,7 +377,6 @@ __declspec(noinline) static ULONG_PTR EtwMon_LocateGuidHashTable(PULONG pOutStri
             }
         }
     } while (FALSE);
-    VMProtectEnd();
     return foundTable;
 }
 
@@ -417,7 +415,6 @@ NTSTATUS EtwMonitor::Init(VOID)
 __declspec(noinline) static ULONG EtwMon_ScanRegList(PLIST_ENTRY pRegListHead, ULONG bucketIdx)
 {
     ULONG hits = 0;
-    VMProtectBeginUltra("EtwMonitor::ScanRegList");
     PLIST_ENTRY pCurReg = pRegListHead->Flink;
     ULONG regDepth = 0;
 
@@ -461,7 +458,6 @@ __declspec(noinline) static ULONG EtwMon_ScanRegList(PLIST_ENTRY pRegListHead, U
         pCurReg = pCurReg->Flink;
     }
 
-    VMProtectEnd();
     return hits;
 }
 
@@ -474,7 +470,6 @@ __declspec(noinline) ULONG EtwMonitor::CheckAceEtwProviders(VOID)
 
     __try
     {
-        VMProtectBeginUltra("EtwMonitor::CheckAceEtwProviders");
         do
         {
             if (!g_bAceDetected || g_AceModuleCount == 0)
@@ -560,7 +555,6 @@ __declspec(noinline) ULONG EtwMonitor::CheckAceEtwProviders(VOID)
                 }
             }
         } while (FALSE);
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -584,7 +578,6 @@ __declspec(noinline) ULONG EtwMonitor::CheckAceEtwProviders(VOID)
 __declspec(noinline) ULONG EtwMonitor::ScanAll(VOID)
 {
     ULONG result = 0;
-    VMProtectBeginUltra("EtwMonitor::ScanAll");
     static ULONG s_etwTick = 0;
     if (!g_bAceDetected || g_AceModuleCount == 0)
     {
@@ -599,6 +592,5 @@ __declspec(noinline) ULONG EtwMonitor::ScanAll(VOID)
     {
         result = CheckAceEtwProviders();
     }
-    VMProtectEnd();
     return result;
 }

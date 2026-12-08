@@ -189,7 +189,7 @@ int FindUnusedPort(int startPort)
     }
 
     // 2. 兜底方案：如果随机寻找失败，顺序遍历可用端口，保证可用性
-    for (int port = startPort; port < 65535; ++port)
+    for (int port = startPort; port <= 65535; ++port)
     {
         SOCKET tempSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (tempSock == INVALID_SOCKET)
@@ -211,17 +211,41 @@ int FindUnusedPort(int startPort)
     return 0;
 }
 
+std::mutex gVarMutex;
 bool blogged_packet, game_shellcode_packet, leech_shellcode_packet, game_inject_packet;
+
+static std::string SafeFixedString(const char *buf, size_t cap)
+{
+    if (!buf || cap == 0)
+        return {};
+    return std::string(buf, strnlen(buf, cap));
+}
+
+struct SocketGuard
+{
+    SOCKET sock;
+    explicit SocketGuard(SOCKET s) : sock(s) {}
+    ~SocketGuard() { close(); }
+    void close()
+    {
+        if (sock != INVALID_SOCKET)
+        {
+            closesocket(sock);
+            sock = INVALID_SOCKET;
+        }
+    }
+    SocketGuard(const SocketGuard &) = delete;
+    SocketGuard &operator=(const SocketGuard &) = delete;
+};
 
 void handle_client(SOCKET clientSock, sockaddr_in clientAddr);
 typedef bool(__stdcall *ConnectLeech)(std::string serverIP);
 uint32_t CalcCRC32(const uint8_t *data, size_t len)
 {
     static uint32_t table[256];
-    static bool init = false;
+    static std::once_flag initFlag;
 
-    if (!init)
-    {
+    std::call_once(initFlag, []() {
         for (uint32_t i = 0; i < 256; ++i)
         {
             uint32_t c = i;
@@ -231,8 +255,7 @@ uint32_t CalcCRC32(const uint8_t *data, size_t len)
             }
             table[i] = c;
         }
-        init = true;
-    }
+    });
 
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i)
@@ -265,10 +288,19 @@ bool discvoer_service()
 {
     // 1. 初始化与 Socket 创建 (合并定义)
     WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
+    {
+        DBG("[UDP-Discovery] WSAStartup failed: %d", WSAGetLastError());
+        return false;
+    }
     char clientIP[INET_ADDRSTRLEN], buffer[DISCOVER_BUFFER_SIZE];
 
     SOCKET serverSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (serverSocket == INVALID_SOCKET)
+    {
+        DBG("[UDP-Discovery] socket() failed: %d", WSAGetLastError());
+        return false;
+    }
 
     // 允许重用地址，防止服务重启时 bind 失败
     int opt = 1;
@@ -312,7 +344,13 @@ bool discvoer_service()
                     DBG("[UDP-Discovery] Failed to find available port for client %s", clientIP);
                 }
                 std::string hostMacs = GetHostPhysicalMacAddresses();
-                std::string reply = "DISCOVER_RESPONSE|" + std::to_string(freePort) + "|" + gVar.dynamic_key;
+                std::string dynKey;
+                {
+                    std::lock_guard<std::mutex> lock(gVarMutex);
+                    dynKey = gVar.dynamic_key;
+                    gVar.clientIP = std::string(clientIP);
+                }
+                std::string reply = "DISCOVER_RESPONSE|" + std::to_string(freePort) + "|" + dynKey;
                 if (!hostMacs.empty())
                 {
                     reply += "|" + hostMacs;
@@ -326,7 +364,6 @@ bool discvoer_service()
                 }
                 ConsoleLog(logMsg, Log_Success);
                 DBG("[UDP-Discovery] Assigned port %d, MAC(s): %s, responded to client %s", freePort, hostMacs.c_str(), clientIP);
-                gVar.clientIP = std::string(clientIP);
                 continue;
             }
         }
@@ -387,20 +424,33 @@ SOCKET accept_with_timeout(SOCKET serverSock, struct sockaddr *addr, int *addrLe
 bool tcp_server_create()
 {
     // 1. 初始化状态与 Winsock (合并赋值减少换行)
-    blogged_packet = game_shellcode_packet = leech_shellcode_packet = false;
-    game_inject_packet = false;
-
-    if (gVar.dynamic_key.empty())
     {
-        gVar.dynamic_key = GenerateRandomHexKey(32);
+        std::lock_guard<std::mutex> lock(gVarMutex);
+        blogged_packet = game_shellcode_packet = leech_shellcode_packet = false;
+        game_inject_packet = false;
+
+        if (gVar.dynamic_key.empty())
+        {
+            gVar.dynamic_key = GenerateRandomHexKey(32);
+        }
     }
 
     WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
+    {
+        DBG("[TCP-Server] WSAStartup failed: %d", WSAGetLastError());
+        return false;
+    }
 
     // 2. 配置 TCP Socket
     DBG("[TCP-Server] Creating TCP server socket on port %d...", AUTH_PORT);
     SOCKET serverSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (serverSock == INVALID_SOCKET)
+    {
+        DBG("[TCP-Server] socket() failed: %d", WSAGetLastError());
+        WSACleanup();
+        return false;
+    }
 
     // 设置地址重用，允许程序崩溃重启后立即绑定
     int opt = 1;
@@ -415,7 +465,12 @@ bool tcp_server_create()
         DBG("[TCP-Server] bind failed on port %d, error: %d", AUTH_PORT, WSAGetLastError());
         goto _SERVER_CLEANUP;
     }
-    listen(serverSock, 5);
+    if (listen(serverSock, 5) == SOCKET_ERROR)
+    {
+        ConsoleLog("Failed to listen on TCP server port.", Log_Error);
+        DBG("[TCP-Server] listen failed on port %d, error: %d", AUTH_PORT, WSAGetLastError());
+        goto _SERVER_CLEANUP;
+    }
     ConsoleLog(L10N("deploy.host_success"), Log_Success);
     DBG("[TCP-Server] Server successfully listening on port %d, ready for connections", AUTH_PORT);
 
@@ -479,10 +534,15 @@ bool SendBinaryPacket(SOCKET clientSock, const void *data, size_t size, const st
 {
     try
     {
-        // 1. 将二进制数据转为 Hex -> EncryptHex -> Bytes
-        std::string hexStr = BytesToHex_char(reinterpret_cast<const uint8_t *>(data), size);
-        std::string encrypted_hex = EncryptDataHex(hexStr, dynamicKey);
-        std::vector<uint8_t> sendBody = HexToBytes(encrypted_hex);
+        // 直接使用 AES-256-GCM 原始字节流加密，免除多余 Hex 翻倍
+        const uint8_t *pBytes = reinterpret_cast<const uint8_t *>(data);
+        std::vector<uint8_t> plain(pBytes, pBytes + size);
+        std::vector<uint8_t> sendBody = EncryptDataRaw(plain, dynamicKey);
+        if (sendBody.empty())
+        {
+            ConsoleLog(L10N("transfer.content_failed"), Log_Error);
+            return false;
+        }
 
         // 2. 构造外层协议头
         PacketHeader header{};
@@ -530,15 +590,21 @@ bool SendBinaryAck(SOCKET clientSock, uint16_t cmd, uint32_t status, const char 
     {
         strncpy_s(ack.Reason, status == 0 ? "success" : "error", _TRUNCATE);
     }
-    bool ret = SendBinaryPacket(clientSock, &ack, sizeof(ack), gVar.dynamic_key);
+    std::string dynKey;
+    {
+        std::lock_guard<std::mutex> lock(gVarMutex);
+        dynKey = gVar.dynamic_key;
+    }
+    bool ret = SendBinaryPacket(clientSock, &ack, sizeof(ack), dynKey);
     return ret;
 }
 
 /**
  * @brief 方案2纯二进制命令帧分发处理中心 (彻底抹除明文伪 XML 标签字符串)
  */
-static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const uint8_t *data, size_t size)
+static bool HandleBinaryCommand(SocketGuard &sockGuard, sockaddr_in clientAddr, const uint8_t *data, size_t size)
 {
+    SOCKET clientSock = sockGuard.sock;
     VMProtectBeginUltra("HandleBinaryCommand");
     if (!data || size < sizeof(HSTV_HEADER))
     {
@@ -567,56 +633,56 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
             return true;
         }
         const auto *req = reinterpret_cast<const HSTV_LOGIN_REQ *>(data);
-        gVar.slogin_data.card_key = req->CardKey;
-        gVar.slogin_data.client_signature = req->Hwid;
-        gVar.brand_version = req->BrandVersion;
-        gVar.selected_game = req->SelectedGame;
-        gVar.client_version = req->ClientVersion;
-        gVar.curAppVersion = req->ClientVersion;
-        gVar.connection_port = std::to_string(req->ConnectPort);
+        std::string cardKey = SafeFixedString(req->CardKey, sizeof(req->CardKey));
+        std::string hwid = SafeFixedString(req->Hwid, sizeof(req->Hwid));
+        std::string brandVer = SafeFixedString(req->BrandVersion, sizeof(req->BrandVersion));
+        std::string selGame = SafeFixedString(req->SelectedGame, sizeof(req->SelectedGame));
+        std::string cliVer = SafeFixedString(req->ClientVersion, sizeof(req->ClientVersion));
+        std::string loginUrl = SafeFixedString(req->LoginUrl, sizeof(req->LoginUrl));
 
-        if (req->ConnectMode > 0)
+        int connMode = 1;
         {
-            gVar.connection_mode = req->ConnectMode;
-        }
-        if (req->DriverMode > 0)
-        {
-            gVar.driver_mode = req->DriverMode;
-        }
-        if (req->ApiUrl[0] != '\0')
-        {
-            Environment::Current.api = req->ApiUrl;
-            Environment::Current.api_url = req->ApiUrl;
-            gVar.api_url = req->ApiUrl;
-        }
-        if (req->LoginUrl[0] != '\0')
-        {
-            Environment::Current.login_url = req->LoginUrl;
-            gVar.login_url = req->LoginUrl;
-        }
-        if (req->ReportUrl[0] != '\0')
-        {
-            Environment::Current.report = req->ReportUrl;
-            Environment::Current.report_url = req->ReportUrl;
-            gVar.report_url = req->ReportUrl;
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            gVar.slogin_data.card_key = cardKey;
+            gVar.slogin_data.client_signature = hwid;
+            gVar.brand_version = brandVer;
+            gVar.selected_game = selGame;
+            gVar.client_version = cliVer;
+            gVar.curAppVersion = cliVer;
+            gVar.connection_port = std::to_string(req->ConnectPort);
+
+            if (req->ConnectMode > 0)
+            {
+                gVar.connection_mode = req->ConnectMode;
+            }
+            if (req->DriverMode > 0)
+            {
+                gVar.driver_mode = req->DriverMode;
+            }
+            if (!loginUrl.empty())
+            {
+                Environment::Current.login_url = loginUrl;
+                gVar.login_url = loginUrl;
+            }
+            connMode = gVar.connection_mode;
         }
 
         std::string mode_str = "Unknown";
-        if (gVar.connection_mode == 1)
+        if (connMode == 1)
             mode_str = "DMA";
-        else if (gVar.connection_mode == 2)
+        else if (connMode == 2)
             mode_str = "TCP";
-        else if (gVar.connection_mode == 3)
+        else if (connMode == 3)
             mode_str = "UDP";
-        else if (gVar.connection_mode == 4)
+        else if (connMode == 4)
             mode_str = "USB";
-        else if (gVar.connection_mode == 5)
+        else if (connMode == 5)
             mode_str = "ETH";
         ConsoleLog("Connection Mode: [" + mode_str + "]", Log_Info);
 
-        DBG("[LoginReq] CardKey: %s, Hwid: %s, Brand: %s, Game: %s, ClientVer: %s, Port: %u, ConnMode: %u, DrvMode: %u, ApiUrl: %s, LoginUrl: %s, ReportUrl: %s",
-            req->CardKey, req->Hwid, req->BrandVersion, req->SelectedGame, req->ClientVersion, req->ConnectPort, req->ConnectMode, req->DriverMode,
-            req->ApiUrl, req->LoginUrl, req->ReportUrl);
+        DBG("[LoginReq] CardKey: %s, Hwid: %s, Brand: %s, Game: %s, ClientVer: %s, Port: %u, ConnMode: %u, DrvMode: %u, LoginUrl: %s",
+            cardKey.c_str(), hwid.c_str(), brandVer.c_str(), selGame.c_str(), cliVer.c_str(), req->ConnectPort, req->ConnectMode, req->DriverMode,
+            loginUrl.c_str());
 
         if (req->ConnectPort == 0)
         {
@@ -625,7 +691,7 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
             VMProtectEnd();
             return true;
         }
-        if (gVar.connection_mode == 4)
+        if (connMode == 4)
         {
             if (!CheckUsbDeviceMI05())
             {
@@ -638,7 +704,10 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
         }
         ConsoleLog(L10N("auth.deployed_success"), Log_Success);
         SendBinaryAck(clientSock, HSTV_CMD_LOGIN_ACK, 0, "success");
-        blogged_packet = true;
+        {
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            blogged_packet = true;
+        }
         VMProtectEnd();
         return true;
     }
@@ -655,12 +724,22 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
     {
         char clientIp[INET_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &clientAddr.sin_addr, clientIp, sizeof(clientIp));
-        gVar.clientIP = std::string(clientIp);
         std::string hostMacs = GetHostPhysicalMacAddresses();
-        std::string reply = gVar.dynamic_key;
+        std::string firstMac;
         if (!hostMacs.empty())
         {
-            reply += "|" + hostMacs;
+            size_t commaPos = hostMacs.find(',');
+            firstMac = (commaPos == std::string::npos) ? hostMacs : hostMacs.substr(0, commaPos);
+        }
+        std::string reply;
+        {
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            gVar.clientIP = std::string(clientIp);
+            reply = gVar.dynamic_key;
+        }
+        if (!firstMac.empty())
+        {
+            reply += "|" + firstMac;
         }
         SendBinaryAck(clientSock, HSTV_CMD_MANUAL_CONNECT_ACK, 0, reply.c_str());
         VMProtectEnd();
@@ -677,7 +756,8 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
         const auto *scReq = reinterpret_cast<const HSTV_CMD_SHELLCODE_REQ *>(data);
         const uint8_t *payload = data + sizeof(HSTV_CMD_SHELLCODE_REQ);
         size_t payloadSize = size - sizeof(HSTV_CMD_SHELLCODE_REQ);
-        if (payloadSize < scReq->CodeSize + scReq->ExtraSize)
+        uint64_t totalScSize = static_cast<uint64_t>(scReq->CodeSize) + static_cast<uint64_t>(scReq->ExtraSize);
+        if (static_cast<uint64_t>(payloadSize) < totalScSize)
         {
             SendBinaryAck(clientSock, HSTV_CMD_SHELLCODE_DATA_ACK, 1, "payload truncated");
             VMProtectEnd();
@@ -685,27 +765,34 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
         }
 
         std::string hexData = BytesToHex_char(payload, scReq->CodeSize);
-        if (scReq->ShellcodeType == 1) // Game
         {
-            gVar.game_shellcode_hex = hexData;
-            if (scReq->ExtraSize > 0)
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            if (scReq->ShellcodeType == 1) // Game
             {
-                gVar.shellcode_extra_data = std::string(reinterpret_cast<const char *>(payload + scReq->CodeSize), scReq->ExtraSize);
+                gVar.game_shellcode_hex = hexData;
+                if (scReq->ExtraSize > 0)
+                {
+                    gVar.shellcode_extra_data = std::string(reinterpret_cast<const char *>(payload + scReq->CodeSize), scReq->ExtraSize);
+                }
+                game_shellcode_packet = true;
             }
-            game_shellcode_packet = true;
+            else if (scReq->ShellcodeType == 2) // Leech
+            {
+                gVar.leech_shellcode_hex = hexData;
+            }
+            else if (scReq->ShellcodeType == 3) // LeechDriver
+            {
+                gVar.leech_driver_shellcode_hex = hexData;
+                leech_shellcode_packet = true;
+            }
+        }
+        if (scReq->ShellcodeType == 1)
             ConsoleLog(L10N("deploy.program_data"), Log_Success);
-        }
-        else if (scReq->ShellcodeType == 2) // Leech
-        {
-            gVar.leech_shellcode_hex = hexData;
+        else if (scReq->ShellcodeType == 2)
             ConsoleLog(L10N("deploy.dual_data1"), Log_Success);
-        }
-        else if (scReq->ShellcodeType == 3) // LeechDriver
-        {
-            gVar.leech_driver_shellcode_hex = hexData;
-            leech_shellcode_packet = true;
+        else if (scReq->ShellcodeType == 3)
             ConsoleLog(L10N("deploy.dual_data2"), Log_Success);
-        }
+
         SendBinaryAck(clientSock, HSTV_CMD_SHELLCODE_DATA_ACK, 0, "success");
         VMProtectEnd();
         return true;
@@ -743,7 +830,245 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
         VMProtectEnd();
         return true;
     }
-    break;
+    case HSTV_CMD_DRIVER_DATA_REQ:
+    {
+        char clientIpStr[INET_ADDRSTRLEN] = {0};
+        inet_ntop(AF_INET, &clientAddr.sin_addr, clientIpStr, sizeof(clientIpStr));
+        bool logged = false;
+        std::string expectedIp;
+        {
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            logged = blogged_packet;
+            expectedIp = gVar.clientIP;
+        }
+        if (!logged || (!expectedIp.empty() && expectedIp != clientIpStr))
+        {
+            ConsoleLog(L10N("auth.data_error"), Log_Error);
+            SendBinaryAck(clientSock, HSTV_CMD_DRIVER_DATA_ACK, 1, "auth.unauthorized");
+            VMProtectEnd();
+            return true;
+        }
+        if (size < sizeof(HSTV_DRIVER_DATA_REQ))
+        {
+            SendBinaryAck(clientSock, HSTV_CMD_DRIVER_DATA_ACK, 1, "auth.data_error");
+            VMProtectEnd();
+            return true;
+        }
+        const auto *req = reinterpret_cast<const HSTV_DRIVER_DATA_REQ *>(data);
+        constexpr uint32_t kMaxDriverBytes = 32u * 1024u * 1024u;
+        if (req->LeechCoreSize > kMaxDriverBytes || req->WhiteDriverSize > kMaxDriverBytes)
+        {
+            SendBinaryAck(clientSock, HSTV_CMD_DRIVER_DATA_ACK, 1, "auth.size_exceeded");
+            VMProtectEnd();
+            return true;
+        }
+        uint64_t totalNeeded = static_cast<uint64_t>(sizeof(HSTV_DRIVER_DATA_REQ)) +
+                               static_cast<uint64_t>(req->LeechCoreSize) +
+                               static_cast<uint64_t>(req->WhiteDriverSize);
+        if (static_cast<uint64_t>(size) < totalNeeded)
+        {
+            SendBinaryAck(clientSock, HSTV_CMD_DRIVER_DATA_ACK, 1, "auth.payload_truncated");
+            VMProtectEnd();
+            return true;
+        }
+
+        const uint8_t *leechPtr = data + sizeof(HSTV_DRIVER_DATA_REQ);
+        const uint8_t *whitePtr = leechPtr + req->LeechCoreSize;
+
+        // 强制校验 PayloadCRC32（移除 != 0 跳过漏洞）
+        uint32_t calcCrc = 0;
+        if (req->LeechCoreSize > 0)
+            calcCrc ^= CalcCRC32(leechPtr, req->LeechCoreSize);
+        if (req->WhiteDriverSize > 0)
+            calcCrc ^= CalcCRC32(whitePtr, req->WhiteDriverSize);
+        if (calcCrc != req->PayloadCRC32)
+        {
+            ConsoleLog(L10N("auth.data_error2"), Log_Error);
+            SendBinaryAck(clientSock, HSTV_CMD_DRIVER_DATA_ACK, 1, "auth.data_error2");
+            Reporter::Report("ProcessDriverData", 0xC000000D, "双机驱动数据包 CRC32 校验失败 (auth.data_error2)");
+            VMProtectEnd();
+            return true;
+        }
+
+        std::string leechHex = (req->LeechCoreSize > 0) ? BytesToHex_char(leechPtr, req->LeechCoreSize) : std::string();
+        std::string whiteHex = (req->WhiteDriverSize > 0) ? BytesToHex_char(whitePtr, req->WhiteDriverSize) : std::string();
+        {
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            if (!leechHex.empty())
+            {
+                gVar.leech_shellcode_hex = std::move(leechHex);
+            }
+            if (!whiteHex.empty())
+            {
+                gVar.leech_driver_shellcode_hex = std::move(whiteHex);
+            }
+            else if (req->DriverMode == 1)
+            {
+                SecureWipeContainer(gVar.leech_driver_shellcode_hex);
+            }
+            gVar.driver_mode = req->DriverMode;
+            gVar.connection_mode = req->ConnectMode;
+        }
+
+        ConsoleLog(L10N("deploy.dual_data1"), Log_Success);
+        SendBinaryAck(clientSock, HSTV_CMD_DRIVER_DATA_ACK, 0, "success");
+        VMProtectEnd();
+        return true;
+    }
+    case HSTV_CMD_DRIVER_START_REQ:
+    {
+        char clientIpStr[INET_ADDRSTRLEN] = {0};
+        inet_ntop(AF_INET, &clientAddr.sin_addr, clientIpStr, sizeof(clientIpStr));
+        bool logged = false;
+        std::string expectedIp;
+        std::string dynKey;
+        bool hasLeechData = false;
+        std::string connPortStr;
+        {
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            logged = blogged_packet;
+            expectedIp = gVar.clientIP;
+            dynKey = gVar.dynamic_key;
+            hasLeechData = !gVar.leech_shellcode_hex.empty();
+            connPortStr = gVar.connection_port;
+        }
+
+        auto sendStartAck = [&](const HSTV_CMD_DRIVER_INIT_ACK &ack) {
+            SendBinaryPacket(clientSock, &ack, sizeof(ack), dynKey);
+        };
+
+        if (!logged || (!expectedIp.empty() && expectedIp != clientIpStr) || size < sizeof(HSTV_DRIVER_START_REQ) || !hasLeechData)
+        {
+            ConsoleLog(L10N("auth.data_error"), Log_Error);
+            HSTV_CMD_DRIVER_INIT_ACK errAck{};
+            errAck.Magic = HSTV_FRAME_MAGIC;
+            errAck.Cmd = HSTV_CMD_DRIVER_START_ACK;
+            errAck.StatusCode = logged ? 0xC000000D : 0xC0000022;
+            sendStartAck(errAck);
+            VMProtectEnd();
+            return true;
+        }
+
+        const auto *req = reinterpret_cast<const HSTV_DRIVER_START_REQ *>(data);
+        std::string loginUrl = SafeFixedString(req->LoginUrl, sizeof(req->LoginUrl));
+        std::string cardKey = SafeFixedString(req->CardKey, sizeof(req->CardKey));
+        DRV_LEASE_TICKET_DATA leaseTicket = req->LeaseTicket;
+
+        {
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            gVar.driver_mode = req->DriverMode;
+            gVar.connection_mode = req->ConnectMode;
+            if (!loginUrl.empty())
+            {
+                Environment::Current.login_url = loginUrl;
+                gVar.login_url = loginUrl;
+            }
+            if (!cardKey.empty())
+            {
+                gVar.slogin_data.card_key = cardKey;
+            }
+            gVar.lease_ticket = leaseTicket;
+            gVar.has_lease_ticket = (leaseTicket.Magic == DRV_LEASE_MAGIC);
+            connPortStr = gVar.connection_port;
+        }
+        DBG("[DriverStart] Starting deployment with DriverMode=%u, ConnectMode=%u, LoginUrl=%s, CardKey=%.16s...",
+            req->DriverMode, req->ConnectMode, loginUrl.c_str(), cardKey.c_str());
+
+        uint16_t targetPort = 0;
+        try
+        {
+            targetPort = static_cast<uint16_t>(connPortStr.empty() ? 0 : std::stoi(connPortStr));
+        }
+        catch (...)
+        {
+            targetPort = 0;
+        }
+
+        std::string failReason;
+        bool success = DeployKernelDriver(failReason, req->ConnectMode, req->DriverMode, targetPort, req->SessionToken);
+
+        uint16_t activePort = 0;
+        if (success && req->DriverMode == 1)
+        {
+            DBG("[DriverStart] Activating transport via IOCTL on \\\\.\\MsNetEndpoint with targetPort=%u...", targetPort);
+            const DRV_LEASE_TICKET_DATA *pLease = (leaseTicket.Magic == DRV_LEASE_MAGIC) ? &leaseTicket : nullptr;
+            success = VerifyAndActivateDriver(failReason, req->ConnectMode, targetPort, req->SessionToken, activePort, pLease);
+            if (success && activePort > 0)
+            {
+                std::lock_guard<std::mutex> lock(gVarMutex);
+                gVar.connection_port = std::to_string(activePort);
+                connPortStr = gVar.connection_port;
+                DBG("[DriverStart] Transport activated, bound to port: %u", activePort);
+            }
+        }
+        else if (success && req->DriverMode == 2)
+        {
+            activePort = targetPort;
+            {
+                std::lock_guard<std::mutex> lock(gVarMutex);
+                gVar.connection_port = std::to_string(activePort);
+                connPortStr = gVar.connection_port;
+            }
+            DBG("[DriverStart] Mode 2: Core driver active and listening on port: %u", activePort);
+        }
+
+        HSTV_CMD_DRIVER_INIT_ACK ack{};
+        ack.Magic = HSTV_FRAME_MAGIC;
+        ack.Cmd = HSTV_CMD_DRIVER_START_ACK;
+        ack.StatusCode = success ? 0 : 0xC0000001;
+        ack.ConnectMode = req->ConnectMode;
+        try
+        {
+            ack.BoundDataPort = static_cast<uint16_t>(connPortStr.empty() ? 0 : std::stoi(connPortStr));
+        }
+        catch (...)
+        {
+            ack.BoundDataPort = 0;
+        }
+        ack.WipedInitBytes = 0x1000;
+
+        sendStartAck(ack);
+
+        if (!success)
+        {
+            ConsoleLog(L10N("deploy.failed"), Log_Error);
+            DBG("[-] [DriverStart] Driver deployment failed (StatusCode=0x%08X). Preserving host_loader (no exit, no self-deletion).", ack.StatusCode);
+
+            uint32_t reportStatus = ack.StatusCode;
+            std::string reasonChinese = Reporter::FormatFailReason(failReason, reportStatus);
+            std::string modeStr = (req->DriverMode == 1) ? "模式1 (标准内核服务加载)" : "模式2 (白驱动PTE原位内存映射)";
+            std::string connStr = (req->ConnectMode == 1) ? "DMA" : ((req->ConnectMode == 2) ? "TCP" : ((req->ConnectMode == 3) ? "UDP" : ((req->ConnectMode == 5) ? "ETH" : "USB")));
+
+            std::string detail = "驱动部署激活失败：\r\n"
+                                 "【中文根因】" + reasonChinese + "\r\n"
+                                 "【原始描述】" + (failReason.empty() ? "无" : failReason) + "\r\n"
+                                 "【运行参数】" + modeStr + "，通信协议: " + connStr;
+
+            Reporter::Report("ProcessDriverStart", reportStatus, detail);
+            VMProtectEnd();
+            return true;
+        }
+
+        ConsoleLog(L10N("system.preparing_close"), Log_Success);
+        Sleep(500);
+        sockGuard.close();
+
+        {
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            SecureWipeContainer(gVar.leech_shellcode_hex);
+            SecureWipeContainer(gVar.leech_driver_shellcode_hex);
+            SecureWipeContainer(gVar.game_shellcode_hex);
+            SecureWipeContainer(gVar.shellcode_extra_data);
+        }
+
+        DBG("[DriverStart] Driver activated. Waiting for client ping handshake to trigger kernel-side delayed purge...");
+        VMProtectEnd();
+        while (true)
+        {
+            Sleep(1000);
+        }
+        return true;
+    }
     default:
         break;
     }
@@ -753,297 +1078,68 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
 
 void handle_client(SOCKET clientSock, sockaddr_in clientAddr)
 {
-    // ====== 0️⃣ 结构化二进制指令帧嗅探分发 (HSTV_FRAME_MAGIC) ======
-    HSTV_HEADER peekHdr{};
-    int peekBytes = recv(clientSock, reinterpret_cast<char *>(&peekHdr), sizeof(peekHdr), MSG_PEEK);
-    if (peekBytes >= static_cast<int>(sizeof(peekHdr)) && peekHdr.Magic == HSTV_FRAME_MAGIC)
+    SocketGuard sockGuard(clientSock);
+    try
     {
-        // 步骤 1: 接收双机驱动数据包 (HSTV_CMD_DRIVER_DATA_REQ)
-        if (peekHdr.Cmd == HSTV_CMD_DRIVER_DATA_REQ)
+        // ====== 1️⃣ 传统协议包头处理 ======
+        PacketHeader header{};
+        if (!RecvAll(clientSock, reinterpret_cast<uint8_t *>(&header), sizeof(header)))
         {
-            HSTV_DRIVER_DATA_REQ req{};
-            if (!RecvAll(clientSock, reinterpret_cast<uint8_t *>(&req), sizeof(req)))
-            {
-                closesocket(clientSock);
-                return;
-            }
-
-            // 1. 接收 Leech (原始核心驱动) 二进制流
-            std::vector<uint8_t> leechBytes(req.LeechCoreSize);
-            if (req.LeechCoreSize > 0 && !RecvAll(clientSock, leechBytes.data(), req.LeechCoreSize))
-            {
-                closesocket(clientSock);
-                return;
-            }
-
-            // 2. 接收白驱动 (Machenike.sys) 二进制流 (Mode 2 PTE 映射模式下有效)
-            std::vector<uint8_t> whiteDriverBytes(req.WhiteDriverSize);
-            if (req.WhiteDriverSize > 0 && !RecvAll(clientSock, whiteDriverBytes.data(), req.WhiteDriverSize))
-            {
-                closesocket(clientSock);
-                return;
-            }
-
-            // 3. 聚合负载 CRC32 强校验
-            if (req.PayloadCRC32 != 0)
-            {
-                uint32_t calcCrc = 0;
-                if (req.LeechCoreSize > 0)
-                    calcCrc ^= CalcCRC32(leechBytes.data(), req.LeechCoreSize);
-                if (req.WhiteDriverSize > 0)
-                    calcCrc ^= CalcCRC32(whiteDriverBytes.data(), req.WhiteDriverSize);
-                if (calcCrc != req.PayloadCRC32)
-                {
-                    ConsoleLog(L10N("auth.data_error2"), Log_Error);
-                    HSTV_COMMON_ACK ack{};
-                    ack.Magic = HSTV_FRAME_MAGIC;
-                    ack.Cmd = HSTV_CMD_DRIVER_DATA_ACK;
-                    ack.Status = 1;
-                    strncpy_s(ack.Reason, "auth.data_error2", _TRUNCATE);
-                    SendAll(clientSock, reinterpret_cast<const uint8_t *>(&ack), sizeof(ack));
-                    Reporter::Report("ProcessDriverData", 0xC000000D, "双机驱动数据包 CRC32 校验失败 (auth.data_error2)");
-                    closesocket(clientSock);
-                    return;
-                }
-            }
-
-            // 写入全局变量缓存供步骤 2 加载驱动使用
-            if (!leechBytes.empty())
-            {
-                gVar.leech_shellcode_hex = BytesToHex(leechBytes);
-            }
-            if (!whiteDriverBytes.empty())
-            {
-                gVar.leech_driver_shellcode_hex = BytesToHex(whiteDriverBytes);
-            }
-            else if (req.DriverMode == 1)
-            {
-                // 正常加载模式：清空白驱动缓存，确保不落地白驱动
-                SecureWipeContainer(gVar.leech_driver_shellcode_hex);
-            }
-            gVar.driver_mode = req.DriverMode;
-            gVar.connection_mode = req.ConnectMode;
-
-            ConsoleLog(L10N("deploy.dual_data1"), Log_Success);
-            HSTV_COMMON_ACK ack{};
-            ack.Magic = HSTV_FRAME_MAGIC;
-            ack.Cmd = HSTV_CMD_DRIVER_DATA_ACK;
-            ack.Status = 0;
-            strncpy_s(ack.Reason, "success", _TRUNCATE);
-            SendAll(clientSock, reinterpret_cast<const uint8_t *>(&ack), sizeof(ack));
-            closesocket(clientSock);
+            DBG("[Protocol] Failed to receive PacketHeader");
             return;
         }
 
-        // 步骤 2: 驱动加载启动请求包 (HSTV_CMD_DRIVER_START_REQ)
-        if (peekHdr.Cmd == HSTV_CMD_DRIVER_START_REQ)
+        // ====== 2️⃣ 校验协议头 (bodySize 上限 32MB) ======
+        constexpr uint32_t kMaxBodySize = 32u * 1024u * 1024u;
+        if (header.magic != PACKET_MAGIC || header.version != PACKET_VERSION || header.bodySize == 0 || header.bodySize > kMaxBodySize)
         {
-            HSTV_DRIVER_START_REQ req{};
-            constexpr size_t baseLen = offsetof(HSTV_DRIVER_START_REQ, CardKey);
-            if (!RecvAll(clientSock, reinterpret_cast<uint8_t *>(&req), baseLen))
-            {
-                DBG("[DriverStart] Failed to receive HSTV_DRIVER_START_REQ base header (%zu bytes)", baseLen);
-                closesocket(clientSock);
-                return;
-            }
-            fd_set readSet;
-            FD_ZERO(&readSet);
-            FD_SET(clientSock, &readSet);
-            timeval tv{0, 50000}; // 50ms 探测兼容是否附带 CardKey[64] 尾帧
-            if (select(0, &readSet, nullptr, nullptr, &tv) > 0)
-            {
-                RecvAll(clientSock, reinterpret_cast<uint8_t *>(req.CardKey), sizeof(req.CardKey));
-            }
-
-            if (gVar.leech_shellcode_hex.empty())
-            {
-                ConsoleLog(L10N("auth.data_error"), Log_Error);
-                HSTV_CMD_DRIVER_INIT_ACK errAck{};
-                errAck.Magic = HSTV_FRAME_MAGIC;
-                errAck.Cmd = HSTV_CMD_DRIVER_START_ACK;
-                errAck.StatusCode = 0xC000000D; // STATUS_INVALID_PARAMETER
-                SendAll(clientSock, reinterpret_cast<const uint8_t *>(&errAck), sizeof(errAck));
-                closesocket(clientSock);
-                return;
-            }
-
-            gVar.driver_mode = req.DriverMode;
-            gVar.connection_mode = req.ConnectMode;
-            if (req.ApiUrl[0] != '\0')
-            {
-                Environment::Current.api = req.ApiUrl;
-                Environment::Current.api_url = req.ApiUrl;
-                gVar.api_url = req.ApiUrl;
-            }
-            if (req.LoginUrl[0] != '\0')
-            {
-                Environment::Current.login_url = req.LoginUrl;
-                gVar.login_url = req.LoginUrl;
-            }
-            if (req.ReportUrl[0] != '\0')
-            {
-                Environment::Current.report = req.ReportUrl;
-                Environment::Current.report_url = req.ReportUrl;
-                gVar.report_url = req.ReportUrl;
-            }
-            if (req.CardKey[0] != '\0')
-            {
-                gVar.slogin_data.card_key = req.CardKey;
-            }
-            DBG("[DriverStart] Starting deployment with DriverMode=%u, ConnectMode=%u, ApiUrl=%s, LoginUrl=%s, ReportUrl=%s, CardKey=%.16s...",
-                req.DriverMode, req.ConnectMode, req.ApiUrl, req.LoginUrl, req.ReportUrl, gVar.slogin_data.card_key.c_str());
-
-            // 解析登录时从控制端传入的指定通信端口
-            uint16_t targetPort = 0;
-            try
-            {
-                targetPort = static_cast<uint16_t>(gVar.connection_port.empty() ? 0 : std::stoi(gVar.connection_port));
-            }
-            catch (...)
-            {
-                targetPort = 0;
-            }
-
-            std::string failReason = "";
-            bool success = DeployKernelDriver(failReason, req.ConnectMode, req.DriverMode, targetPort, req.SessionToken);
-
-            // ★★★ 核心突破：执行驱动与 host_loader 专属双向防伪验签与 IOCTL 激活 ★★★
-            uint16_t activePort = 0;
-            if (success && req.DriverMode == 1)
-            {
-                DBG("[DriverStart] Activating transport via IOCTL on \\\\.\\MsNetEndpoint with targetPort=%u...", targetPort);
-                success = VerifyAndActivateDriver(failReason, req.ConnectMode, targetPort, req.SessionToken, activePort);
-                if (success && activePort > 0)
-                {
-                    gVar.connection_port = std::to_string(activePort);
-                    DBG("[DriverStart] Transport activated, bound to port: %u", activePort);
-                }
-            }
-            else if (success && req.DriverMode == 2)
-            {
-                // In Mode 2, DriverEntry has already been triggered by kernel shellcode and bound to targetPort
-                activePort = targetPort;
-                gVar.connection_port = std::to_string(activePort);
-                DBG("[DriverStart] Mode 2: Core driver active and listening on port: %u", activePort);
-            }
-
-            HSTV_CMD_DRIVER_INIT_ACK ack{};
-            ack.Magic = HSTV_FRAME_MAGIC;
-            ack.Cmd = HSTV_CMD_DRIVER_START_ACK;
-            ack.StatusCode = success ? 0 : 0xC0000001; // STATUS_UNSUCCESSFUL
-            ack.ConnectMode = req.ConnectMode;
-            try
-            {
-                ack.BoundDataPort = static_cast<uint16_t>(gVar.connection_port.empty() ? 0 : std::stoi(gVar.connection_port));
-            }
-            catch (...)
-            {
-                ack.BoundDataPort = 0;
-            }
-            ack.WipedInitBytes = 0x1000;
-
-            // 回发 ACK 就绪包
-            SendAll(clientSock, reinterpret_cast<const uint8_t *>(&ack), sizeof(ack));
-
-            if (!success)
-            {
-                // 失败分支：绝不自删除、绝不退出进程，保持 host_loader 继续存活并提供排查
-                ConsoleLog(L10N("deploy.failed"), Log_Error);
-                DBG("[-] [DriverStart] Driver deployment failed (StatusCode=0x%08X). Preserving host_loader (no exit, no self-deletion).", ack.StatusCode);
-
-                uint32_t reportStatus = ack.StatusCode;
-                std::string reasonChinese = Reporter::FormatFailReason(failReason, reportStatus);
-                std::string modeStr = (req.DriverMode == 1) ? "模式1 (标准内核服务加载)" : "模式2 (白驱动PTE原位内存映射)";
-                std::string connStr = (req.ConnectMode == 1) ? "DMA" : ((req.ConnectMode == 2) ? "TCP" : ((req.ConnectMode == 3) ? "UDP" : ((req.ConnectMode == 5) ? "ETH" : "USB")));
-
-                std::string detail = "驱动部署激活失败：\r\n"
-                                     "【中文根因】" + reasonChinese + "\r\n"
-                                     "【原始描述】" + (failReason.empty() ? "无" : failReason) + "\r\n"
-                                     "【运行参数】" + modeStr + "，通信协议: " + connStr;
-
-                Reporter::Report("ProcessDriverStart", reportStatus, detail);
-                closesocket(clientSock);
-                return;
-            }
-
-            // 成功分支：延时确保对端接收完成，然后关闭套接字并安全退出
-            ConsoleLog(L10N("system.preparing_close"), Log_Success);
-            Sleep(500); // 等待对端 TCP 接收完成
-            closesocket(clientSock);
-
-            // 密码学清零敏感载荷缓冲区
-            SecureWipeContainer(gVar.leech_shellcode_hex);
-            SecureWipeContainer(gVar.leech_driver_shellcode_hex);
-            SecureWipeContainer(gVar.game_shellcode_hex);
-            SecureWipeContainer(gVar.shellcode_extra_data);
-
-            // 保持进程存活，等待对端客户端与驱动首个 Ping 握手成功后，由驱动内核工作项延时 5 秒统一终止并粉碎文件
-            // 严禁在此处抢先自删除，以确保对端 Ping 链路连通与状态确证
-            DBG("[DriverStart] Driver activated. Waiting for client ping handshake to trigger kernel-side delayed purge...");
-            while (true)
-            {
-                Sleep(1000);
-            }
+            ConsoleLog(L10N("auth.data_error"), Log_Error);
+            DBG("[Protocol] Header validation failed: magic=0x%08X, version=%u, bodySize=%u", header.magic, header.version, header.bodySize);
             return;
         }
-    }
 
-    // ====== 1️⃣ 传统协议包头处理 ======
-    PacketHeader header{};
-    if (!RecvAll(clientSock, reinterpret_cast<uint8_t *>(&header), sizeof(header)))
-    {
-        DBG("[Protocol] Failed to receive PacketHeader");
-        closesocket(clientSock);
-        WSACleanup();
-        return;
-    }
+        // ====== 3️⃣ 接收数据体 ======
+        std::vector<uint8_t> body(header.bodySize);
+        if (!RecvAll(clientSock, body.data(), body.size()))
+        {
+            DBG("[Protocol] Failed to receive packet body (%u bytes)", header.bodySize);
+            return;
+        }
 
-    // ====== 2️⃣ 校验协议头 ======
-    if (header.magic != PACKET_MAGIC || header.version != PACKET_VERSION || header.bodySize <= 0 || header.bodySize > 100 * 1024 * 1024) // 10MB 上限
-    {
-        ConsoleLog(L10N("auth.data_error"), Log_Error);
-        DBG("[Protocol] Header validation failed: magic=0x%08X, version=%u, bodySize=%u", header.magic, header.version, header.bodySize);
-        closesocket(clientSock);
-        WSACleanup();
-        return;
-    }
-
-    // ====== 3️⃣ 接收数据体 ======
-    std::vector<uint8_t> body(header.bodySize);
-    if (!RecvAll(clientSock, body.data(), body.size()))
-    {
-        DBG("[Protocol] Failed to receive packet body (%u bytes)", header.bodySize);
-        closesocket(clientSock);
-        WSACleanup();
-        return;
-    }
-
-    // ====== 4️⃣ CRC 强校验（对加密后的数据）======
-    if (header.crc32 != 1)
-    {
+        // ====== 4️⃣ CRC 强校验（无条件校验）======
         uint32_t crc = CalcCRC32(body.data(), body.size());
         if (crc != header.crc32)
         {
             ConsoleLog(L10N("auth.data_error2"), Log_Error);
             DBG("[Protocol] Packet CRC mismatch! Expected: 0x%08X, Calculated: 0x%08X", header.crc32, crc);
-            closesocket(clientSock);
-            WSACleanup();
             return;
         }
-    }
-    std::string encrypted_hex = BytesToHex(body);
-    std::string str = DecryptDataHex(encrypted_hex, gVar.dynamic_key);
 
-    // 方案2：纯二进制帧强类型分发，消除明文字符串与 XML 伪标签
-    std::vector<uint8_t> decryptedBytes = HexToBytes(str);
-    DBG("[Protocol] Successfully decrypted packet body (%zu bytes), dispatching command...", decryptedBytes.size());
-    if (HandleBinaryCommand(clientSock, clientAddr, decryptedBytes.data(), decryptedBytes.size()))
+        // 直接调用 AES-256-GCM 原始字节流解密（免除多余 Hex 翻倍）
+        std::string dynKey;
+        {
+            std::lock_guard<std::mutex> lock(gVarMutex);
+            dynKey = gVar.dynamic_key;
+        }
+        std::vector<uint8_t> decryptedBytes = DecryptDataRaw(body, dynKey);
+        if (decryptedBytes.empty())
+        {
+            ConsoleLog(L10N("auth.data_error"), Log_Error);
+            DBG("[Protocol] DecryptDataRaw failed or returned empty");
+            return;
+        }
+
+        DBG("[Protocol] Successfully decrypted packet body (%zu bytes), dispatching command...", decryptedBytes.size());
+        if (HandleBinaryCommand(sockGuard, clientAddr, decryptedBytes.data(), decryptedBytes.size()))
+        {
+            return;
+        }
+
+        ConsoleLog(L10N("auth.data_error"), Log_Error);
+        DBG("[Protocol] Unhandled or invalid command packet received");
+    }
+    catch (...)
     {
-        return;
+        DBG("[Protocol] Unhandled exception in handle_client");
     }
-
-    // 未知或非法协议包，记录日志并安全关闭
-    ConsoleLog(L10N("auth.data_error"), Log_Error);
-    DBG("[Protocol] Unhandled or invalid command packet received");
-    closesocket(clientSock);
 }

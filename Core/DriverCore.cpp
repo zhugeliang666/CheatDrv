@@ -44,9 +44,7 @@ ACE_MODULE_RANGE g_AceModules[ACE_MAX_TRACKED_MODULES] = {0};
 ULONG g_AceModuleCount = 0;
 BOOLEAN g_bAceDetected = FALSE;
 volatile LONGLONG g_GameProcessStartTime = 0;
-CHAR g_ApiUrl[128] = {0};
 CHAR g_LoginUrl[128] = {0};
-CHAR g_ReportUrl[128] = {0};
 CHAR g_BrandVersion[32] = {0};
 CHAR g_SelectedGame[32] = {0};
 CHAR g_ClientVersion[32] = {0};
@@ -316,15 +314,11 @@ ULONGLONG MachenikeGetUnixTimeSeconds(IN MACHENIKE_KERNEL_INTERFACE *UserVar)
  * 启动通信服务端 (TCP / UDP / USB)
  * 客户端由同机 R3 控制下发，无需经过 UDP 广播发现等待，直接上线并设置 WFP 保护
  */
-static NTSTATUS StartTransportByIo(MACHENIKE_KERNEL_INTERFACE *UserVar, const DRV_BOOT_CONFIG *pBootConfig)
+static __forceinline ULONG64 DeriveSessionCryptKey(const DRV_BOOT_CONFIG *pBootConfig)
 {
-    if (!UserVar || !pBootConfig)
-    {
-        ExceptionReporter::Report("StartTransportByIo", STATUS_INVALID_PARAMETER, "UserVar or pBootConfig is NULL");
-        return STATUS_INVALID_PARAMETER;
-    }
+    if (!pBootConfig)
+        return 0;
 
-    // 方案 1: 基于 SessionToken 动态派生通信加密密钥 (去分支化抗 Patch 绑定，全模式通用)
     UCHAR dynAuthKey[16];
     BuildKernelAuthKey(dynAuthKey);
 
@@ -341,6 +335,10 @@ static NTSTATUS StartTransportByIo(MACHENIKE_KERNEL_INTERFACE *UserVar, const DR
     if (fHasSessionToken)
     {
         dynamicKey = *(const ULONG64 *)pBootConfig->SessionToken;
+        if (dynamicKey == 0)
+        {
+            dynamicKey = Utils::SipHash24(dynAuthKey, pBootConfig->SessionToken, 16);
+        }
     }
     else if (pBootConfig->AuthToken != 0)
     {
@@ -348,6 +346,27 @@ static NTSTATUS StartTransportByIo(MACHENIKE_KERNEL_INTERFACE *UserVar, const DR
             Utils::SipHash24(dynAuthKey, (const UCHAR *)&pBootConfig->AuthToken, sizeof(pBootConfig->AuthToken));
     }
     RtlSecureZeroMemory(dynAuthKey, sizeof(dynAuthKey));
+    return dynamicKey;
+}
+
+static NTSTATUS StartTransportByIo(MACHENIKE_KERNEL_INTERFACE *UserVar, const DRV_BOOT_CONFIG *pBootConfig)
+{
+    if (!UserVar || !pBootConfig)
+    {
+        ExceptionReporter::Report("StartTransportByIo", STATUS_INVALID_PARAMETER, "UserVar or pBootConfig is NULL");
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // 方案 1: 基于 SessionToken 动态派生通信加密密钥 (去分支化抗 Patch 绑定，全模式通用)
+    ULONG64 dynamicKey = DeriveSessionCryptKey(pBootConfig);
+#if ENABLE_AUTH
+    if (dynamicKey == 0)
+    {
+        DBG("[-] StartTransportByIo: Derived SessionCryptKey is 0 under ENABLE_AUTH");
+        ExceptionReporter::Report("StartTransportByIo", STATUS_ACCESS_DENIED, "Derived SessionCryptKey is zero");
+        return STATUS_ACCESS_DENIED;
+    }
+#endif
     if (dynamicKey != 0)
     {
         TransportManager::SetSessionCryptKey(dynamicKey);
@@ -421,7 +440,7 @@ NTSTATUS DriverCore::ApplyBootConfigAndStart(MACHENIKE_KERNEL_INTERFACE *UserVar
 {
     if (!pCfgEx)
         return STATUS_INVALID_PARAMETER;
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(callerPid);
 #endif
     if (pCfgEx->BrandVersion[0] != '\0')
@@ -430,6 +449,7 @@ NTSTATUS DriverCore::ApplyBootConfigAndStart(MACHENIKE_KERNEL_INTERFACE *UserVar
             UserVar->Func.memcpy(g_BrandVersion, pCfgEx->BrandVersion, sizeof(g_BrandVersion));
         else
             memcpy(g_BrandVersion, pCfgEx->BrandVersion, sizeof(g_BrandVersion));
+        g_BrandVersion[sizeof(g_BrandVersion) - 1] = '\0';
         DBG("[+] Driver received BrandVersion: %s", g_BrandVersion);
         ExceptionReporter::SetBrandVersion(g_BrandVersion);
     }
@@ -439,6 +459,7 @@ NTSTATUS DriverCore::ApplyBootConfigAndStart(MACHENIKE_KERNEL_INTERFACE *UserVar
             UserVar->Func.memcpy(g_SelectedGame, pCfgEx->SelectedGame, sizeof(g_SelectedGame));
         else
             memcpy(g_SelectedGame, pCfgEx->SelectedGame, sizeof(g_SelectedGame));
+        g_SelectedGame[sizeof(g_SelectedGame) - 1] = '\0';
         DBG("[+] Driver received SelectedGame: %s", g_SelectedGame);
         ExceptionReporter::SetSelectedGame(g_SelectedGame);
     }
@@ -448,6 +469,7 @@ NTSTATUS DriverCore::ApplyBootConfigAndStart(MACHENIKE_KERNEL_INTERFACE *UserVar
             UserVar->Func.memcpy(g_ClientVersion, pCfgEx->ClientVersion, sizeof(g_ClientVersion));
         else
             memcpy(g_ClientVersion, pCfgEx->ClientVersion, sizeof(g_ClientVersion));
+        g_ClientVersion[sizeof(g_ClientVersion) - 1] = '\0';
         DBG("[+] Driver received ClientVersion: %s", g_ClientVersion);
         ExceptionReporter::SetClientVersion(g_ClientVersion);
     }
@@ -457,6 +479,7 @@ NTSTATUS DriverCore::ApplyBootConfigAndStart(MACHENIKE_KERNEL_INTERFACE *UserVar
             UserVar->Func.memcpy(g_CardKey, pCfgEx->CardKey, sizeof(g_CardKey));
         else
             memcpy(g_CardKey, pCfgEx->CardKey, sizeof(g_CardKey));
+        g_CardKey[sizeof(g_CardKey) - 1] = '\0';
         DBG("[+] Driver received CardKey: %.16s...", g_CardKey);
         ExceptionReporter::SetCardKey(g_CardKey);
     }
@@ -466,29 +489,26 @@ NTSTATUS DriverCore::ApplyBootConfigAndStart(MACHENIKE_KERNEL_INTERFACE *UserVar
             UserVar->Func.memcpy(g_LoginUrl, pCfgEx->LoginUrl, sizeof(g_LoginUrl));
         else
             memcpy(g_LoginUrl, pCfgEx->LoginUrl, sizeof(g_LoginUrl));
+        g_LoginUrl[sizeof(g_LoginUrl) - 1] = '\0';
         DBG("[+] Driver received LoginUrl: %s", g_LoginUrl);
+        ExceptionReporter::SetApiUrl(g_LoginUrl);
     }
-    if (pCfgEx->ReportUrl[0] != '\0')
+#if ENABLE_AUTH
+    if (!DrvSecurity::VerifyAndApplyLeaseTicket(UserVar, &pCfgEx->LeaseTicket, pCfgEx->CardKey))
     {
-        if (UserVar && UserVar->Func.memcpy)
-            UserVar->Func.memcpy(g_ReportUrl, pCfgEx->ReportUrl, sizeof(g_ReportUrl));
-        else
-            memcpy(g_ReportUrl, pCfgEx->ReportUrl, sizeof(g_ReportUrl));
-        DBG("[+] Driver received ReportUrl: %s", g_ReportUrl);
+        DBG("[-] ApplyBootConfigAndStart: Host lease ticket verification failed");
+        return STATUS_ACCESS_DENIED;
     }
-    if (pCfgEx->ApiUrl[0] != '\0')
+#else
+    if (pCfgEx->LeaseTicket.Magic == DRV_LEASE_MAGIC)
     {
-        if (UserVar && UserVar->Func.memcpy)
-            UserVar->Func.memcpy(g_ApiUrl, pCfgEx->ApiUrl, sizeof(g_ApiUrl));
-        else
-            memcpy(g_ApiUrl, pCfgEx->ApiUrl, sizeof(g_ApiUrl));
-        DBG("[+] Driver received ApiUrl: %s", g_ApiUrl);
-        ExceptionReporter::SetApiUrl(g_ApiUrl);
+        if (!DrvSecurity::VerifyAndApplyLeaseTicket(UserVar, &pCfgEx->LeaseTicket, pCfgEx->CardKey))
+        {
+            DBG("[-] ApplyBootConfigAndStart: Host lease ticket verification failed");
+            return STATUS_ACCESS_DENIED;
+        }
     }
-    else if (g_ReportUrl[0] != '\0')
-    {
-        ExceptionReporter::SetApiUrl(g_ReportUrl);
-    }
+#endif
     NTSTATUS status = StartTransportByIo(UserVar, &pCfgEx->Base);
     if (NT_SUCCESS(status) && (pCfgEx->Base.Flags & DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP) &&
         pCfgEx->HostLoaderPath[0] != L'\0')
@@ -500,7 +520,8 @@ NTSTATUS DriverCore::ApplyBootConfigAndStart(MACHENIKE_KERNEL_INTERFACE *UserVar
 static PDEVICE_OBJECT g_pDeviceObject = NULL;
 static UNICODE_STRING g_DeviceName = {};
 static UNICODE_STRING g_SymbolicLinkName = {};
-static BOOLEAN g_SymbolicLinkCreated = FALSE;
+static volatile LONG s_DeviceActivated = 0;
+static volatile LONG s_SymbolicLinkCreatedFlag = 0;
 NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -517,11 +538,21 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
         IoCompleteRequest(pIrp, IO_NO_INCREMENT);
         return STATUS_DEVICE_NOT_READY;
     }
+    if (InterlockedCompareExchange(&s_DeviceActivated, 1, 0) != 0)
+    {
+        pIrp->IoStatus.Status = STATUS_DEVICE_BUSY;
+        pIrp->IoStatus.Information = 0;
+        if (UserVar->Func.IofCompleteRequest)
+            UserVar->Func.IofCompleteRequest(pIrp, IO_NO_INCREMENT);
+        else
+            IoCompleteRequest(pIrp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_BUSY;
+    }
     PIO_STACK_LOCATION pIrpStack = IoGetCurrentIrpStackLocation(pIrp);
     ULONG CurrentToken = 0;
     ULONG CurrentProcessId =
         UserVar->Func.PsGetCurrentProcessId ? HandleToULong(UserVar->Func.PsGetCurrentProcessId()) : 0;
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(pDevObj);
     UNREFERENCED_PARAMETER(pIrpStack);
     UNREFERENCED_PARAMETER(CurrentToken);
@@ -617,8 +648,6 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
                     DBG("[+] DispatchCreate: Successfully scanned and decrypted payload from caller process memory "
                         "(Mode=%u Port=%u)",
                         cfgEx.Base.TransportMode, cfgEx.Base.Port);
-                    ULONG64 cloudKey = *(const ULONG64 *)cfgEx.Base.SessionToken;
-                    DrvSecurity::SetAuthStateInvariant(cloudKey);
                     bConfigLoaded = TRUE;
                 }
                 else
@@ -655,26 +684,23 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
                 }
             }
         }
-        VMProtectEnd();
     }
 #endif
     if (NT_SUCCESS(status))
     {
         StartBackgroundEngines(g_pPersistentModuleListAnchor, UserVar);
-#if !(NO_AUTH || ENABLE_NO_AUTH)
-        // 握手激活完成：正式认证模式下在返回 STATUS_SUCCESS 之前删除符号链接与设备对象，消除内核常驻暴露面
-        if (g_SymbolicLinkCreated)
+#if ENABLE_AUTH
+        // 握手激活完成：正式认证模式下在返回 STATUS_SUCCESS 之前原子删除符号链接与设备对象，消除内核常驻暴露面
+        if (InterlockedExchange(&s_SymbolicLinkCreatedFlag, 0) != 0)
         {
             if (UserVar->Func.IoDeleteSymbolicLink)
             {
                 UserVar->Func.IoDeleteSymbolicLink(&g_SymbolicLinkName);
             }
-            g_SymbolicLinkCreated = FALSE;
         }
-        if (g_pDeviceObject)
+        PDEVICE_OBJECT pDev = (PDEVICE_OBJECT)InterlockedExchangePointer((PVOID volatile *)&g_pDeviceObject, NULL);
+        if (pDev)
         {
-            PDEVICE_OBJECT pDev = g_pDeviceObject;
-            g_pDeviceObject = NULL;
             if (UserVar->Func.IoDeleteDevice)
             {
                 UserVar->Func.IoDeleteDevice(pDev);
@@ -684,6 +710,10 @@ NTSTATUS DriverCore::DispatchCreate(PDEVICE_OBJECT pDevObj, PIRP pIrp)
 #else
         DBG("[*] Normal Driver Load: NoAuth enabled - keeping device and symlink after activation");
 #endif
+    }
+    else
+    {
+        InterlockedExchange(&s_DeviceActivated, 0);
     }
     pIrp->IoStatus.Status = status;
     pIrp->IoStatus.Information = 0;
@@ -895,7 +925,6 @@ NO_OBFUS static VOID ScanAceModuleState(PKLDR_DATA_TABLE_ENTRY ModuleListAnchor,
  */
 NO_OBFUS static VOID ExecuteDeepSecurityScans(ULONG scanRound)
 {
-    VMProtectBeginUltra("DriverCore::ExecuteDeepSecurityScans");
     UNREFERENCED_PARAMETER(scanRound);
 
     /* [类型 1]: 网络驱动与 WFP Hook 深度检测（只读探针 + 去重上报） */
@@ -924,7 +953,6 @@ NO_OBFUS static VOID ExecuteDeepSecurityScans(ULONG scanRound)
 
     /* [类型 6]: 内核 ETW Provider 与注册项 ACE 监控（只读探针 + 去重上报） */
     EtwMonitor::ScanAll();
-    VMProtectEnd();
 }
 
 /*
@@ -1642,6 +1670,10 @@ static NTSTATUS WskIoDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     {
     case IOCTL_MK_START_TRANSPORT:
     {
+#if ENABLE_AUTH
+        status = STATUS_ACCESS_DENIED;
+        break;
+#else
         // 允许基础 20 字节配置或扩展带 SessionToken 的配置
         if (inBufLen < 20 || !inBuf)
         {
@@ -1651,7 +1683,7 @@ static NTSTATUS WskIoDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
         PDRV_BOOT_CONFIG pCfg = (PDRV_BOOT_CONFIG)inBuf;
-#if !(NO_AUTH || ENABLE_NO_AUTH)
+#if ENABLE_AUTH
         if (pCfg->Magic != DRV_BOOT_CONFIG_MAGIC)
         {
             DBG("[-] IOCTL_MK_START_TRANSPORT: Invalid Magic 0x%08X (expected 0x%08X)", pCfg->Magic,
@@ -1709,6 +1741,7 @@ static NTSTATUS WskIoDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             DBG("[+] IOCTL_MK_START_TRANSPORT: Returned DriverSignature=0x%llX to loader", pRsp->DriverSignature);
         }
         break;
+#endif
     }
     case IOCTL_MK_DISCOVER_CLIENT:
     {
@@ -1935,18 +1968,19 @@ VOID DriverCore::DriverUnload(IN PDRIVER_OBJECT pDriverObj)
 #if ENABLE_VT_FRAMEWORK
     VtEngine::Cleanup(UserVar);
 #endif
-    /* 正常加载模式：删除创建的符号链接与设备对象 */
-    if (g_SymbolicLinkCreated)
+    /* 正常加载模式：原子领取并删除创建的符号链接与设备对象 */
+    if (InterlockedExchange(&s_SymbolicLinkCreatedFlag, 0) != 0)
     {
         UserVar->Func.IoDeleteSymbolicLink(&g_SymbolicLinkName);
-        g_SymbolicLinkCreated = FALSE;
         DBG("[+] Normal Driver Load: Deleted symbolic link %wZ", &g_SymbolicLinkName);
     }
-    if (g_pDeviceObject)
     {
-        UserVar->Func.IoDeleteDevice(g_pDeviceObject);
-        g_pDeviceObject = NULL;
-        DBG("[+] Normal Driver Load: Deleted device object %wZ", &g_DeviceName);
+        PDEVICE_OBJECT pDev = (PDEVICE_OBJECT)InterlockedExchangePointer((PVOID volatile *)&g_pDeviceObject, NULL);
+        if (pDev)
+        {
+            UserVar->Func.IoDeleteDevice(pDev);
+            DBG("[+] Normal Driver Load: Deleted device object %wZ", &g_DeviceName);
+        }
     }
 #if (MK_ENABLE_FAKE_LDR)
     /* ACE 对抗：在启用伪造 LDR 模式下清理并恢复宿主真实 LDR 项，防止驱动卸载后悬空指针导致 BSOD */
@@ -2387,6 +2421,8 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
         {
         }
         InterlockedExchange(&s_ManualMapMode, bIsManualMap ? 1 : 0);
+        InterlockedExchange(&s_DeviceActivated, 0);
+        InterlockedExchange(&s_SymbolicLinkCreatedFlag, 0);
         InterlockedExchange(&s_DeleteLoaderAbort, 0);
         InterlockedExchange(&s_DeleteLoaderQueued, 0);
         InterlockedExchange(&s_DeleteLoaderRunning, 0);
@@ -2444,79 +2480,100 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
             MK_SERVER_START_PARAMS srvParams = {};
             PDRV_BOOT_CONFIG pBootConfig = (PDRV_BOOT_CONFIG)pRegistryPath;
             PDRV_BOOT_CONFIG_EX pBootConfigEx = NULL;
-#if !(NO_AUTH || ENABLE_NO_AUTH)
+            BOOLEAN bHasExtendedConfig = FALSE;
+#if ENABLE_AUTH
             if (pBootConfig && pBootConfig->Magic == DRV_BOOT_CONFIG_MAGIC)
+            {
+                bHasExtendedConfig = ((pBootConfig->Flags & DRV_BOOT_FLAG_EXTENDED_CONFIG) != 0);
+            }
+            if (!pBootConfig || pBootConfig->Magic != DRV_BOOT_CONFIG_MAGIC || !bHasExtendedConfig)
+            {
+                DBG("[-] ManualMap: Missing valid DRV_BOOT_CONFIG_EX (pBootConfig=%p, Flags=0x%08X)",
+                    pBootConfig, pBootConfig ? pBootConfig->Flags : 0);
+                ExceptionReporter::Report("DriverEntry_ManualMap", STATUS_ACCESS_DENIED,
+                                          "ManualMap missing valid extended boot config");
+                DriverCore::DriverUnload(pDriverObj);
+                if (!bIsHostRealDriverObj)
+                    RtlZeroMemory(pDriverObj, sizeof(DRIVER_OBJECT));
+                g_pDriverObj = NULL;
+                return STATUS_ACCESS_DENIED;
+            }
 #else
+            if (pBootConfig)
+            {
+                bHasExtendedConfig = ((pBootConfig->Flags & DRV_BOOT_FLAG_EXTENDED_CONFIG) != 0);
+            }
             if (pBootConfig)
 #endif
             {
                 DBG("[+] Received BootConfig from Loader: Mode=%u Port=%u", pBootConfig->TransportMode,
                     pBootConfig->Port);
-                pBootConfigEx = (PDRV_BOOT_CONFIG_EX)pBootConfig;
-                if (pBootConfigEx->BrandVersion[0] != '\0')
+                if (bHasExtendedConfig)
                 {
-                    if (UserVar && UserVar->Func.memcpy)
-                        UserVar->Func.memcpy(g_BrandVersion, pBootConfigEx->BrandVersion, sizeof(g_BrandVersion));
-                    else
-                        memcpy(g_BrandVersion, pBootConfigEx->BrandVersion, sizeof(g_BrandVersion));
-                    DBG("[+] Driver received BrandVersion: %s", g_BrandVersion);
-                    ExceptionReporter::SetBrandVersion(g_BrandVersion);
-                }
-                if (pBootConfigEx->SelectedGame[0] != '\0')
-                {
-                    if (UserVar && UserVar->Func.memcpy)
-                        UserVar->Func.memcpy(g_SelectedGame, pBootConfigEx->SelectedGame, sizeof(g_SelectedGame));
-                    else
-                        memcpy(g_SelectedGame, pBootConfigEx->SelectedGame, sizeof(g_SelectedGame));
-                    DBG("[+] Driver received SelectedGame: %s", g_SelectedGame);
-                    ExceptionReporter::SetSelectedGame(g_SelectedGame);
-                }
-                if (pBootConfigEx->ClientVersion[0] != '\0')
-                {
-                    if (UserVar && UserVar->Func.memcpy)
-                        UserVar->Func.memcpy(g_ClientVersion, pBootConfigEx->ClientVersion, sizeof(g_ClientVersion));
-                    else
-                        memcpy(g_ClientVersion, pBootConfigEx->ClientVersion, sizeof(g_ClientVersion));
-                    DBG("[+] Driver received ClientVersion: %s", g_ClientVersion);
-                    ExceptionReporter::SetClientVersion(g_ClientVersion);
-                }
-                if (pBootConfigEx->CardKey[0] != '\0')
-                {
-                    if (UserVar && UserVar->Func.memcpy)
-                        UserVar->Func.memcpy(g_CardKey, pBootConfigEx->CardKey, sizeof(g_CardKey));
-                    else
-                        memcpy(g_CardKey, pBootConfigEx->CardKey, sizeof(g_CardKey));
-                    DBG("[+] Driver received CardKey: %.16s...", g_CardKey);
-                    ExceptionReporter::SetCardKey(g_CardKey);
-                }
-                if (pBootConfigEx->LoginUrl[0] != '\0')
-                {
-                    if (UserVar && UserVar->Func.memcpy)
-                        UserVar->Func.memcpy(g_LoginUrl, pBootConfigEx->LoginUrl, sizeof(g_LoginUrl));
-                    else
-                        memcpy(g_LoginUrl, pBootConfigEx->LoginUrl, sizeof(g_LoginUrl));
-                    DBG("[+] Driver received LoginUrl: %s", g_LoginUrl);
-                }
-                if (pBootConfigEx->ReportUrl[0] != '\0')
-                {
-                    if (UserVar && UserVar->Func.memcpy)
-                        UserVar->Func.memcpy(g_ReportUrl, pBootConfigEx->ReportUrl, sizeof(g_ReportUrl));
-                    else
-                        memcpy(g_ReportUrl, pBootConfigEx->ReportUrl, sizeof(g_ReportUrl));
-                    DBG("[+] Driver received ReportUrl: %s", g_ReportUrl);
-                }
-                if (pBootConfigEx->ApiUrl[0] != '\0')
-                {
-                    if (UserVar && UserVar->Func.memcpy)
-                        UserVar->Func.memcpy(g_ApiUrl, pBootConfigEx->ApiUrl, sizeof(g_ApiUrl));
-                    else
-                        memcpy(g_ApiUrl, pBootConfigEx->ApiUrl, sizeof(g_ApiUrl));
-                    DBG("[+] Driver received ApiUrl: %s", g_ApiUrl);
-                    ExceptionReporter::SetApiUrl(g_ApiUrl);
-                }
-                else if (g_ReportUrl[0] != '\0')
-                {
-                    ExceptionReporter::SetApiUrl(g_ReportUrl);
+                    pBootConfigEx = (PDRV_BOOT_CONFIG_EX)pBootConfig;
+                    if (pBootConfigEx->BrandVersion[0] != '\0')
+                    {
+                        if (UserVar && UserVar->Func.memcpy)
+                            UserVar->Func.memcpy(g_BrandVersion, pBootConfigEx->BrandVersion, sizeof(g_BrandVersion));
+                        else
+                            memcpy(g_BrandVersion, pBootConfigEx->BrandVersion, sizeof(g_BrandVersion));
+                        g_BrandVersion[sizeof(g_BrandVersion) - 1] = '\0';
+                        DBG("[+] Driver received BrandVersion: %s", g_BrandVersion);
+                        ExceptionReporter::SetBrandVersion(g_BrandVersion);
+                    }
+                    if (pBootConfigEx->SelectedGame[0] != '\0')
+                    {
+                        if (UserVar && UserVar->Func.memcpy)
+                            UserVar->Func.memcpy(g_SelectedGame, pBootConfigEx->SelectedGame, sizeof(g_SelectedGame));
+                        else
+                            memcpy(g_SelectedGame, pBootConfigEx->SelectedGame, sizeof(g_SelectedGame));
+                        g_SelectedGame[sizeof(g_SelectedGame) - 1] = '\0';
+                        DBG("[+] Driver received SelectedGame: %s", g_SelectedGame);
+                        ExceptionReporter::SetSelectedGame(g_SelectedGame);
+                    }
+                    if (pBootConfigEx->ClientVersion[0] != '\0')
+                    {
+                        if (UserVar && UserVar->Func.memcpy)
+                            UserVar->Func.memcpy(g_ClientVersion, pBootConfigEx->ClientVersion, sizeof(g_ClientVersion));
+                        else
+                            memcpy(g_ClientVersion, pBootConfigEx->ClientVersion, sizeof(g_ClientVersion));
+                        g_ClientVersion[sizeof(g_ClientVersion) - 1] = '\0';
+                        DBG("[+] Driver received ClientVersion: %s", g_ClientVersion);
+                        ExceptionReporter::SetClientVersion(g_ClientVersion);
+                    }
+                    if (pBootConfigEx->CardKey[0] != '\0')
+                    {
+                        if (UserVar && UserVar->Func.memcpy)
+                            UserVar->Func.memcpy(g_CardKey, pBootConfigEx->CardKey, sizeof(g_CardKey));
+                        else
+                            memcpy(g_CardKey, pBootConfigEx->CardKey, sizeof(g_CardKey));
+                        g_CardKey[sizeof(g_CardKey) - 1] = '\0';
+                        DBG("[+] Driver received CardKey: %.16s...", g_CardKey);
+                        ExceptionReporter::SetCardKey(g_CardKey);
+                    }
+                    if (pBootConfigEx->LoginUrl[0] != '\0')
+                    {
+                        if (UserVar && UserVar->Func.memcpy)
+                            UserVar->Func.memcpy(g_LoginUrl, pBootConfigEx->LoginUrl, sizeof(g_LoginUrl));
+                        else
+                            memcpy(g_LoginUrl, pBootConfigEx->LoginUrl, sizeof(g_LoginUrl));
+                        g_LoginUrl[sizeof(g_LoginUrl) - 1] = '\0';
+                        DBG("[+] Driver received LoginUrl: %s", g_LoginUrl);
+                        ExceptionReporter::SetApiUrl(g_LoginUrl);
+                    }
+#if ENABLE_AUTH
+                    if (!DrvSecurity::VerifyAndApplyLeaseTicket(UserVar, &pBootConfigEx->LeaseTicket, pBootConfigEx->CardKey))
+                    {
+                        DBG("[-] ManualMap: LeaseTicket verification failed");
+                        ExceptionReporter::Report("DriverEntry_ManualMap", STATUS_ACCESS_DENIED,
+                                                  "ManualMap lease ticket verification failed");
+                        DriverCore::DriverUnload(pDriverObj);
+                        if (!bIsHostRealDriverObj)
+                            RtlZeroMemory(pDriverObj, sizeof(DRIVER_OBJECT));
+                        g_pDriverObj = NULL;
+                        return STATUS_ACCESS_DENIED;
+                    }
+#endif
                 }
 #if ENABLE_TRANSPORT_MODES
                 if (pBootConfig->TransportMode == DRV_TRANSPORT_TCP)
@@ -2540,23 +2597,18 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
                 TransportManager::SetConfiguredMode((MK_SERVER_MODE)srvParams.Mode);
 #endif
             }
+#if !ENABLE_AUTH
             else
             {
                 if (!pBootConfig)
                 {
                     DBG("[-] ManualMap: BootConfig pointer is NULL");
                 }
-#if !(NO_AUTH || ENABLE_NO_AUTH)
-                else if (pBootConfig->Magic != DRV_BOOT_CONFIG_MAGIC)
-                {
-                    DBG("[-] ManualMap: BootConfig Magic invalid: 0x%08X (expected 0x%08X)", pBootConfig->Magic,
-                        DRV_BOOT_CONFIG_MAGIC);
-                }
-#endif
             }
+#endif
             if (pBootConfig)
             {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
                 // 免认证调试模式：强制会话密钥固定为 0x8899AABBCCDDEEFFULL，阻断 Loader 传入的动态 AuthToken
                 // 覆盖密钥，与测试客户端 100% 对齐
                 ULONG64 dynamicKey = 0x8899AABBCCDDEEFFULL;
@@ -2564,42 +2616,28 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
                 DrvSecurity::SetAuthStateInvariant(dynamicKey);
                 DBG("[+] DriverEntry_ManualMap: NoAuth mode - Enforced default SessionCryptKey=0x%016llX", dynamicKey);
 #else
-                UCHAR dynAuthKey[16];
-                BuildKernelAuthKey(dynAuthKey);
-
-                ULONG64 dynamicKey = 0;
-                BOOLEAN fHasSessionToken = FALSE;
-                for (int k = 0; k < 16; k++)
+                ULONG64 dynamicKey = DeriveSessionCryptKey(pBootConfig);
+                if (dynamicKey == 0)
                 {
-                    if (pBootConfig->SessionToken[k] != 0)
-                    {
-                        fHasSessionToken = TRUE;
-                        break;
-                    }
+                    DBG("[-] DriverEntry_ManualMap: Derived SessionCryptKey is 0 under ENABLE_AUTH");
+                    ExceptionReporter::Report("DriverEntry_ManualMap", STATUS_ACCESS_DENIED,
+                                              "Derived SessionCryptKey is zero");
+                    DriverCore::DriverUnload(pDriverObj);
+                    if (!bIsHostRealDriverObj)
+                        RtlZeroMemory(pDriverObj, sizeof(DRIVER_OBJECT));
+                    g_pDriverObj = NULL;
+                    return STATUS_ACCESS_DENIED;
                 }
-                if (fHasSessionToken)
-                {
-                    dynamicKey = *(const ULONG64 *)pBootConfig->SessionToken;
-                }
-                else if (pBootConfig->AuthToken != 0)
-                {
-                    dynamicKey = Utils::SipHash24(dynAuthKey, (const UCHAR *)&pBootConfig->AuthToken,
-                                                  sizeof(pBootConfig->AuthToken));
-                }
-                RtlSecureZeroMemory(dynAuthKey, sizeof(dynAuthKey));
-                if (dynamicKey != 0)
-                {
-                    TransportManager::SetSessionCryptKey(dynamicKey);
-                    DrvSecurity::SetAuthStateInvariant(dynamicKey);
-                    DBG("[+] DriverEntry_ManualMap: Derived dynamic SessionCryptKey=0x%016llX", dynamicKey);
-                }
+                TransportManager::SetSessionCryptKey(dynamicKey);
+                DrvSecurity::SetAuthStateInvariant(dynamicKey);
+                DBG("[+] DriverEntry_ManualMap: Derived dynamic SessionCryptKey=0x%016llX", dynamicKey);
 #endif
             }
 #if ENABLE_TRANSPORT_MODES
             /* 若没传入模式或模式无效，则返回失败并卸载驱动 */
             if (srvParams.Mode == 0)
             {
-#if NO_AUTH || ENABLE_NO_AUTH
+#if !ENABLE_AUTH
                 DBG("[*] ManualMap: NoAuth enabled and no transport mode provided, falling back to WSK_TCP Port %u",
                     MK_WSK_DEFAULT_PORT);
                 srvParams.Mode = MK_SERVER_MODE_WSK_TCP;
@@ -2680,6 +2718,7 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
             DBG("[+] DriverEntry_ManualMap: Transport modes disabled (ENABLE_TRANSPORT_MODES=0), skipping server "
                 "start");
 #endif
+            StartBackgroundEngines(g_pPersistentModuleListAnchor, UserVar);
             if (pBootConfigEx && (pBootConfigEx->Base.Flags & DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP) &&
                 pBootConfigEx->HostLoaderPath[0] != L'\0')
             {
@@ -2768,13 +2807,13 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
             }
             if (NT_SUCCESS(status))
             {
-                g_SymbolicLinkCreated = TRUE;
+                InterlockedExchange(&s_SymbolicLinkCreatedFlag, 1);
                 DBG("[+] Normal Driver Load: Created device %wZ and symlink %wZ successfully", &g_DeviceName,
                     &g_SymbolicLinkName);
             }
             else
             {
-                g_SymbolicLinkCreated = FALSE;
+                InterlockedExchange(&s_SymbolicLinkCreatedFlag, 0);
                 DBG("[-] Normal Driver Load: IoCreateSymbolicLink failed (0x%08X), fallback to raw device access", status);
             }
 

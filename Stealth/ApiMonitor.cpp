@@ -357,7 +357,6 @@ __declspec(noinline) static BOOLEAN LocateKeServiceDescriptorTable(VOID)
 
     __try
     {
-        VMProtectBeginUltra("ApiMonitor::LocateKeServiceDescriptorTable");
         do
         {
             if (g_pSsdtServiceTable && g_SsdtServiceLimit > 0)
@@ -434,7 +433,6 @@ __declspec(noinline) static BOOLEAN LocateKeServiceDescriptorTable(VOID)
                 }
             }
         } while (FALSE);
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -896,7 +894,6 @@ NTSTATUS ApiMonitor::Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ PKLDR_D
 __declspec(noinline) ULONG ApiMonitor::CheckSensitiveApiHooks(VOID)
 {
     ULONG alarms = 0;
-    VMProtectBeginUltra("ApiMonitor::CheckSensitiveApiHooks");
     if (g_KernelBase)
     {
         for (ULONG i = 0; i < API_MONITOR_COUNT; i++)
@@ -970,7 +967,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckSensitiveApiHooks(VOID)
             }
         }
     }
-    VMProtectEnd();
     return alarms;
 }
 
@@ -980,7 +976,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckSensitiveApiHooks(VOID)
 __declspec(noinline) ULONG ApiMonitor::CheckSsdtZwHooks(VOID)
 {
     ULONG alarms = 0;
-    VMProtectBeginUltra("ApiMonitor::CheckSsdtZwHooks");
     if (LocateKeServiceDescriptorTable() && g_pSsdtServiceTable)
     {
         for (ULONG k = 0; k < SSDT_ZW_MONITOR_COUNT; k++)
@@ -1051,7 +1046,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckSsdtZwHooks(VOID)
             }
         }
     }
-    VMProtectEnd();
     return alarms;
 }
 
@@ -1066,7 +1060,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckSystemDriverIatHooks(VOID)
 
     __try
     {
-        VMProtectBeginUltra("ApiMonitor::CheckSystemDriverIatHooks");
         if (g_bAceDetected && g_AceModuleCount > 0)
         {
             for (ULONG d = 0; d < CORE_SYS_DRV_COUNT; d++)
@@ -1122,7 +1115,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckSystemDriverIatHooks(VOID)
                 }
             }
         }
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -1145,7 +1137,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckSystemDriverIatHooks(VOID)
 __declspec(noinline) ULONG ApiMonitor::CheckHalAndSwapContextHooks(VOID)
 {
     ULONG alarms = 0;
-    VMProtectBeginUltra("ApiMonitor::CheckHalAndSwapContextHooks");
     if (g_KernelBase)
     {
         /* 1. 一级表槽位指针归属 + 目标函数入口 Inline Hook + 32B 基线校验 */
@@ -1240,7 +1231,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckHalAndSwapContextHooks(VOID)
             }
         }
     }
-    VMProtectEnd();
     return alarms;
 }
 
@@ -1250,7 +1240,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckHalAndSwapContextHooks(VOID)
 __declspec(noinline) ULONG ApiMonitor::CheckPageFaultAndCswitchState(VOID)
 {
     ULONG alarms = 0;
-    VMProtectBeginUltra("ApiMonitor::CheckPageFaultAndCswitchState");
     if (g_KernelBase)
     {
         /* 1. 校验当前核 IDT[0x0E] (#PF) 门描述符是否被重定向 */
@@ -1347,7 +1336,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckPageFaultAndCswitchState(VOID)
             }
         }
     }
-    VMProtectEnd();
     return alarms;
 }
 
@@ -1364,7 +1352,6 @@ __declspec(noinline) static VOID QueryHardwareVtSnapshot(
 
     __try
     {
-        VMProtectBeginUltra("ApiMonitor::QueryHardwareVtSnapshot");
         RtlZeroMemory(outVendor, 16);
         RtlZeroMemory(outAceVtMod, 32 * sizeof(WCHAR));
         *pOutAceVtBase = 0;
@@ -1438,7 +1425,6 @@ __declspec(noinline) static VOID QueryHardwareVtSnapshot(
         }
 
         *pOutMask = mask;
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -1511,7 +1497,6 @@ BOOLEAN ApiMonitor::IsHardwareVtMonitored(VOID)
 __declspec(noinline) ULONG ApiMonitor::CheckHardwareVtState(VOID)
 {
     ULONG alarms = 0;
-    VMProtectBeginUltra("ApiMonitor::CheckHardwareVtState");
     ULONG curMask = 0;
     CHAR curVendor[16] = {0};
     WCHAR aceVtMod[32] = {0};
@@ -1569,7 +1554,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckHardwareVtState(VOID)
                 curVendor);
         }
     }
-    VMProtectEnd();
     return alarms;
 }
 
@@ -1765,7 +1749,6 @@ __declspec(noinline) static ULONG ScanDwmUserProcessHooks(VOID)
     PEPROCESS dwmProc = NULL;
     BOOLEAN bSyncAcquired = FALSE;
 
-    VMProtectBeginUltra("ApiMonitor::ScanDwmUserProcessHooks");
     do
     {
         if (!g_pApiMonUserVar || !g_pApiMonUserVar->Func.KeGetCurrentIrql ||
@@ -2227,7 +2210,6 @@ __declspec(noinline) static ULONG ScanDwmUserProcessHooks(VOID)
     if (dwmProc)
         g_pApiMonUserVar->Func.ObfDereferenceObject(dwmProc);
 
-    VMProtectEnd();
     return alarms;
 }
 
@@ -2238,7 +2220,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckDwmAndGraphicsHooks(VOID)
 
     __try
     {
-        VMProtectBeginUltra("ApiMonitor::CheckDwmAndGraphicsHooks");
         /* 2. 检查内核图形子系统 dxgkrnl.sys 导出表、IAT 与 \\Driver\\dxgkrnl 分发表 */
         if (!g_DxgkrnlBase || g_DxgkrnlEnd <= g_DxgkrnlBase)
         {
@@ -2454,7 +2435,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckDwmAndGraphicsHooks(VOID)
 
         /* 4. 扫描用户态 dwm.exe 进程内部模块 (dwmcore.dll / dxgi.dll / d3d11.dll / udwm.dll / win32u.dll) 截图 Hook */
         alarms += ScanDwmUserProcessHooks();
-        VMProtectEnd();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -2477,7 +2457,6 @@ __declspec(noinline) ULONG ApiMonitor::CheckDwmAndGraphicsHooks(VOID)
 
 __declspec(noinline) VOID ApiMonitor::ScanAll(VOID)
 {
-    VMProtectBeginUltra("ApiMonitor::ScanAll");
     static ULONG s_apiScanRound = 0;
     s_apiScanRound++;
 
@@ -2500,5 +2479,4 @@ __declspec(noinline) VOID ApiMonitor::ScanAll(VOID)
         DBG("[+] ApiMonitor [Round #%lu]: All 28 APIs, 7 SSDT stubs, 7 IATs, %lu HAL slots, %lu SecPtrs, #PF, VT & DWM intact",
             s_apiScanRound, s_HalSlotCount, s_HalSecSlotCount);
     }
-    VMProtectEnd();
 }

@@ -65,8 +65,6 @@ LanguageManager &LanguageManager::GetInstance()
     return instance;
 }
 
-std::string g_key;
-
 bool IsStringUTF8(const std::string &str)
 {
     int num_bytes = 0;
@@ -140,6 +138,7 @@ std::string cToUTF8(const std::string &str)
 
 const char *LanguageManager::GetChar(const std::string &key)
 {
+    static thread_local std::string tl_key;
     auto it = translations.find(key);
     if (it != translations.end())
     {
@@ -152,13 +151,12 @@ const char *LanguageManager::GetChar(const std::string &key)
         {
             resultStr = it->second.english;
         }
-        std::string utf8Str = cToUTF8(resultStr);
-        g_key = utf8Str;
-        return g_key.c_str();
+        tl_key = cToUTF8(resultStr);
+        return tl_key.c_str();
     }
     // 如果找不到键，返回键本身作为fallback
-    g_key = key;
-    return g_key.c_str();
+    tl_key = key;
+    return tl_key.c_str();
 }
 
 std::string LanguageManager::GetString(const std::string &key)

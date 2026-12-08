@@ -19,9 +19,9 @@ namespace Environment
 //							 "http://117.24.12.241:1234/report"
 //};
 #ifdef _DEBUG
-ServerConfig Current = {"https://112.5.37.106:4000", ""};
+ServerConfig Current = {"https://112.5.37.106:4000"};
 #else
-ServerConfig Current = {"", ""};
+ServerConfig Current = {""};
 #endif
 
 } // namespace Environment
@@ -39,12 +39,17 @@ std::string GetLocalIPv4()
 {
     std::string lastIP = "";
     ULONG bufLen = 0;
-    GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &bufLen);
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG ret = GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &bufLen);
+    if ((ret != ERROR_BUFFER_OVERFLOW && ret != NO_ERROR) || bufLen == 0)
+    {
+        return "";
+    }
 
     std::vector<BYTE> buffer(bufLen);
     IP_ADAPTER_ADDRESSES *adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data());
 
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, adapters, &bufLen) != NO_ERROR)
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &bufLen) != NO_ERROR)
     {
         return "";
     }
@@ -58,6 +63,8 @@ std::string GetLocalIPv4()
 
         for (auto u = p->FirstUnicastAddress; u; u = u->Next)
         {
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET)
+                continue;
             SOCKADDR_IN *sa = reinterpret_cast<SOCKADDR_IN *>(u->Address.lpSockaddr);
             char ip[INET_ADDRSTRLEN]{};
             inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip));
@@ -269,17 +276,13 @@ static inline uint64_t SipHash24_Whql(const uint8_t key[16], const uint8_t *msg,
 
 static inline uint32_t CalcWhqlToken(uint64_t counter, uint32_t pid)
 {
-    static const uint8_t s_WhqlKey[16] = {
-        0x3F, 0x7B, 0x9A, 0x1C, 0x5D, 0xE2, 0x48, 0x60,
-        0x81, 0x05, 0xB4, 0xC7, 0xD3, 0xEA, 0xF9, 0x26
-    };
     static const uint32_t s_Salt4 = 0x4D43484EU; // 'MCHN'
 
     uint8_t msg[16] = {};
     memcpy(msg, &counter, 8);
     memcpy(msg + 8, &pid, 4);
     memcpy(msg + 12, &s_Salt4, 4);
-    uint64_t h = SipHash24_Whql(s_WhqlKey, msg, sizeof(msg));
+    uint64_t h = SipHash24_Whql(WHQL_SIPHASH_KEY, msg, sizeof(msg));
     return (uint32_t)(h ^ (h >> 32));
 }
 
@@ -416,7 +419,9 @@ enum class DriverRunningMode
 static DriverRunningMode CheckDriverRunningState()
 {
     DBG("[DriverCheck] Checking for existing active kernel driver instances...");
-    // 1. 检查 Windows 服务管理器中是否存在正常服务模式下的 i225v (或旧版 mswsk) 驱动
+    bool realIntelNic = IsAuthenticIntelI225Service();
+
+    // 1. 检查 Windows 服务管理器中是否存在正常服务模式下的 i225v (非原厂网卡时) 或 mswsk 驱动
     bool isNormalServiceRunning = false;
     SC_HANDLE hSCM = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (hSCM)
@@ -424,6 +429,8 @@ static DriverRunningMode CheckDriverRunningState()
         const wchar_t *checkServices[] = { DRIVER_SPOOF_SERVICE_NAME, L"mswsk" };
         for (const wchar_t *sName : checkServices)
         {
+            if (realIntelNic && _wcsicmp(sName, DRIVER_SPOOF_SERVICE_NAME) == 0)
+                continue;
             SC_HANDLE hSvc = OpenServiceW(hSCM, sName, SERVICE_QUERY_STATUS);
             if (hSvc)
             {
@@ -445,12 +452,16 @@ static DriverRunningMode CheckDriverRunningState()
     wchar_t sysDir[MAX_PATH] = {0};
     GetSystemDirectoryW(sysDir, MAX_PATH);
     namespace fs = std::filesystem;
-    std::string i225vPath = (fs::path(sysDir) / L"drivers" / DRIVER_SPOOF_FILENAME).string();
+    fs::path i225vWPath = fs::path(sysDir) / L"drivers" / DRIVER_SPOOF_FILENAME;
+    std::string i225vPath = i225vWPath.string();
     std::string mswskPath = (fs::path(sysDir) / L"drivers" / L"mswsk.sys").string();
 
-    if (isNormalServiceRunning || IsFileInUseA(i225vPath) || IsFileInUseA(mswskPath))
+    bool i225vLockedByOurs = (!realIntelNic && !IsAuthenticIntelI225File(i225vWPath.wstring()) && IsFileInUseA(i225vPath));
+    bool mswskLocked = IsFileInUseA(mswskPath);
+
+    if (isNormalServiceRunning || i225vLockedByOurs || mswskLocked)
     {
-        DBG("[DriverCheck] Detected running service or locked file: %s", IsFileInUseA(i225vPath) ? i225vPath.c_str() : mswskPath.c_str());
+        DBG("[DriverCheck] Detected running service or locked file: %s", i225vLockedByOurs ? i225vPath.c_str() : mswskPath.c_str());
         return DriverRunningMode::NormalService;
     }
 
@@ -471,14 +482,17 @@ static void StopAndCleanupDriver(DriverRunningMode mode)
 {
     if (mode == DriverRunningMode::NormalService)
     {
-        DBG("[Cleanup] Stopping and removing existing %ls (and mswsk) services...", DRIVER_SPOOF_SERVICE_NAME);
-        // 停止并删除 i225v 与旧版 mswsk 服务
+        bool realIntelNic = IsAuthenticIntelI225Service();
+        DBG("[Cleanup] Stopping and removing existing driver services (realIntelNic=%d)...", realIntelNic ? 1 : 0);
+        // 停止并删除 i225v (非原厂网卡时) 与 mswsk 服务
         SC_HANDLE hSCManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
         if (hSCManager)
         {
             const wchar_t *servicesToClean[] = { DRIVER_SPOOF_SERVICE_NAME, L"mswsk" };
             for (const wchar_t *sName : servicesToClean)
             {
+                if (realIntelNic && _wcsicmp(sName, DRIVER_SPOOF_SERVICE_NAME) == 0)
+                    continue;
                 SC_HANDLE hExisting = OpenServiceW(hSCManager, sName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
                 if (hExisting)
                 {
@@ -497,13 +511,16 @@ static void StopAndCleanupDriver(DriverRunningMode mode)
             CloseServiceHandle(hSCManager);
         }
 
-        // 删除 drivers\i225v.sys 及旧版 drivers\mswsk.sys
+        // 删除 drivers\i225v.sys (非原厂网卡时) 及 drivers\mswsk.sys
         wchar_t sysBuffer[MAX_PATH] = {0};
         if (GetSystemDirectoryW(sysBuffer, MAX_PATH))
         {
             namespace fs = std::filesystem;
             fs::path pI225 = fs::path(sysBuffer) / L"drivers" / DRIVER_SPOOF_FILENAME;
-            try { if (fs::exists(pI225)) fs::remove(pI225); } catch (...) {}
+            if (!realIntelNic && !IsAuthenticIntelI225File(pI225.wstring()))
+            {
+                try { if (fs::exists(pI225)) fs::remove(pI225); } catch (...) {}
+            }
             fs::path pMswsk = fs::path(sysBuffer) / L"drivers" / L"mswsk.sys";
             try { if (fs::exists(pMswsk)) fs::remove(pMswsk); } catch (...) {}
         }
@@ -577,7 +594,7 @@ BOOL InitConfig()
 
 DLL_EXPORT const char *GetApiUrl()
 {
-    const char *ret = Environment::Current.api.c_str();
+    const char *ret = Environment::Current.login_url.c_str();
     return ret;
 }
 

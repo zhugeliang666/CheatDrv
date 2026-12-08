@@ -435,7 +435,7 @@ VOID ParseUrlComponents(const char *url, BOOLEAN *pIsHttps, char *outHost, size_
             *outPort = (USHORT)portVal;
     }
 
-    if (*p == '/')
+    if (*p == '/' && p[1] != '\0')
     {
         strncpy_s(outPath, maxPathLen, p, _TRUNCATE);
     }
@@ -1265,6 +1265,52 @@ static VOID ResolveReportCategory(const char *functionName, NTSTATUS status,
     SafeStrncpy(outTag, cbTag, "KernelException");
 }
 
+static void EscapeHtmlCopy(const char *src, char *dst, size_t dstSize)
+{
+    if (!dst || dstSize == 0)
+        return;
+    if (!src)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0'; ++i)
+    {
+        const char *rep = NULL;
+        size_t repLen = 0;
+        if (src[i] == '&')
+        {
+            rep = "&amp;";
+            repLen = 5;
+        }
+        else if (src[i] == '<')
+        {
+            rep = "&lt;";
+            repLen = 4;
+        }
+        else if (src[i] == '>')
+        {
+            rep = "&gt;";
+            repLen = 4;
+        }
+        if (rep)
+        {
+            if (j + repLen >= dstSize)
+                break;
+            memcpy(dst + j, rep, repLen);
+            j += repLen;
+        }
+        else
+        {
+            if (j + 1 >= dstSize)
+                break;
+            dst[j++] = src[i];
+        }
+    }
+    dst[j] = '\0';
+}
+
 VOID PerformHttp(PDRV_EXCEPTION_REPORT_ITEM pItem)
 {
     if (!pItem || !pItem->UserVar)
@@ -1288,14 +1334,26 @@ VOID PerformHttp(PDRV_EXCEPTION_REPORT_ITEM pItem)
     const char *szGame = pItem->SelectedGame[0] ? pItem->SelectedGame : (s_SelectedGame[0] ? s_SelectedGame : "Default");
     const char *szVer = pItem->ClientVersion[0] ? pItem->ClientVersion : (s_ClientVersion[0] ? s_ClientVersion : "1.0");
 
-    PCHAR httpBufMemory = (PCHAR)TlsAlloc(6144);
+    PCHAR httpBufMemory = (PCHAR)TlsAlloc(9216);
     if (!httpBufMemory)
         return;
 
     CHAR *plainData = httpBufMemory;
-    CHAR *encHex = httpBufMemory + 768;
-    CHAR *httpBody = httpBufMemory + 768 + 1600;
-    CHAR *httpReq = httpBufMemory + 768 + 1600 + 1700;
+    CHAR *encHex = httpBufMemory + 1024;
+    CHAR *httpBody = httpBufMemory + 1024 + 2100;
+    CHAR *httpReq = httpBufMemory + 1024 + 2100 + 2400;
+    CHAR *escBuf = httpBufMemory + 1024 + 2100 + 2400 + 2600;
+
+    CHAR *escGame = escBuf;
+    CHAR *escVer = escBuf + 64;
+    CHAR *escBrand = escBuf + 64 + 32;
+    CHAR *escCardKey = escBuf + 64 + 32 + 64;
+    CHAR *escOs = escBuf + 64 + 32 + 64 + 96;
+    CHAR *escNtos = escBuf + 64 + 32 + 64 + 96 + 96;
+    CHAR *escLoadTime = escBuf + 64 + 32 + 64 + 96 + 96 + 64;
+    CHAR *escFunc = escBuf + 64 + 32 + 64 + 96 + 96 + 64 + 64;
+    CHAR *escStatusDesc = escBuf + 64 + 32 + 64 + 96 + 96 + 64 + 64 + 96;
+    CHAR *escDetail = escBuf + 64 + 32 + 64 + 96 + 96 + 64 + 64 + 96 + 128;
 
     CHAR title[64] = {0};
     CHAR categoryName[48] = {0};
@@ -1307,53 +1365,66 @@ VOID PerformHttp(PDRV_EXCEPTION_REPORT_ITEM pItem)
     const char *statusDesc = ExceptionReporter_GetStatusSemantic(pItem->StatusCode, pItem->FunctionName);
     const char *extraDetail = pItem->ExtraMsg[0] ? pItem->ExtraMsg : "无详细错误描述";
 
-    int plainLen =
-        _snprintf_s(plainData, 768, _TRUNCATE,
-                    "%s\r\n"
-                    "\xF0\x9F\x94\x94 上报类型：%s\r\n"
-                    "------------------------------------\r\n"
-                    "\xF0\x9F\x8E\xAE 目标游戏：%s (v%s)\r\n"
-                    "\xF0\x9F\x8F\xB7\xEF\xB8\x8F 客户端版本：%s\r\n"
-                    "\xF0\x9F\x93\xA6 驱动版本：%s\r\n"
-                    "\xF0\x9F\x94\x91 用户卡密：%s\r\n"
-                    "\xF0\x9F\x92\xBB 系统环境：%s [ntoskrnl: %s]\r\n"
-                    "\xE2\x8F\xB0 加载本驱动时间：%s\r\n"
-                    "\xF0\x9F\x93\x8D 触发例程：%s\r\n"
-                    "\xF0\x9F\x9B\x91 状态代码：0x%08X (%s)\r\n"
-                    "------------------------------------\r\n"
-                    "\xF0\x9F\x93\x8B 诊断详情：\r\n"
-                    "%s",
-                    title,
-                    categoryName,
-                    szGame, szVer,
-                    szBrand,
-                    MK_DRIVER_VERSION,
-                    szCardKey,
-                    s_OsVersionDesc[0] ? s_OsVersionDesc : "未知",
-                    s_NtoskrnlVersion[0] ? s_NtoskrnlVersion : "未知",
-                    s_DriverLoadTimeDesc[0] ? s_DriverLoadTimeDesc : "未知",
-                    pItem->FunctionName,
-                    (ULONG)pItem->StatusCode, statusDesc,
-                    extraDetail);
-    if (plainLen <= 0)
+    EscapeHtmlCopy(szGame, escGame, 64);
+    EscapeHtmlCopy(szVer, escVer, 32);
+    EscapeHtmlCopy(szBrand, escBrand, 64);
+    EscapeHtmlCopy(szCardKey, escCardKey, 96);
+    EscapeHtmlCopy(s_OsVersionDesc[0] ? s_OsVersionDesc : "未知", escOs, 96);
+    EscapeHtmlCopy(s_NtoskrnlVersion[0] ? s_NtoskrnlVersion : "未知", escNtos, 64);
+    EscapeHtmlCopy(s_DriverLoadTimeDesc[0] ? s_DriverLoadTimeDesc : "未知", escLoadTime, 64);
+    EscapeHtmlCopy(pItem->FunctionName, escFunc, 96);
+    EscapeHtmlCopy(statusDesc, escStatusDesc, 128);
+    EscapeHtmlCopy(extraDetail, escDetail, 300);
+
+    const char *cardFmt =
+        "%s\r\n"
+        "\xF0\x9F\x94\x94 上报类型：%s\r\n"
+        "------------------------------------\r\n"
+        "\xF0\x9F\x8E\xAE 目标游戏：<code>%s</code> (v<code>%s</code>)\r\n"
+        "\xF0\x9F\x8F\xB7\xEF\xB8\x8F 客户端版本：<code>%s</code>\r\n"
+        "\xF0\x9F\x93\xA6 驱动版本：<code>%s</code>\r\n"
+        "\xF0\x9F\x94\x91 用户卡密：<code>%s</code>\r\n"
+        "\xF0\x9F\x92\xBB 系统环境：<code>%s</code> [ntoskrnl: <code>%s</code>]\r\n"
+        "\xE2\x8F\xB0 加载本驱动时间：<code>%s</code>\r\n"
+        "\xF0\x9F\x93\x8D 触发例程：<code>%s</code>\r\n"
+        "\xF0\x9F\x9B\x91 状态代码：<code>0x%08X</code> (%s)\r\n"
+        "------------------------------------\r\n"
+        "\xF0\x9F\x93\x8B 诊断详情：\r\n"
+        "<pre><code class=\"language-text\">%s</code></pre>";
+
+    int plainLen = _snprintf_s(plainData, 1024, _TRUNCATE, cardFmt,
+                               title, categoryName,
+                               escGame, escVer, escBrand, MK_DRIVER_VERSION, escCardKey,
+                               escOs, escNtos, escLoadTime, escFunc,
+                               (ULONG)pItem->StatusCode, escStatusDesc, escDetail);
+    if (plainLen <= 0 || plainLen > 1024)
+    {
+        escDetail[128] = '\0';
+        plainLen = _snprintf_s(plainData, 1024, _TRUNCATE, cardFmt,
+                               title, categoryName,
+                               escGame, escVer, escBrand, MK_DRIVER_VERSION, escCardKey,
+                               escOs, escNtos, escLoadTime, escFunc,
+                               (ULONG)pItem->StatusCode, escStatusDesc, escDetail);
+    }
+    if (plainLen <= 0 || plainLen > 1024)
     {
         TlsFree(httpBufMemory);
         return;
     }
 
-    ULONG encHexLen = DrvSecurity::EncryptReportData(plainData, encHex, 1600);
+    ULONG encHexLen = DrvSecurity::EncryptReportData(plainData, encHex, 2100);
 
     int bodyLen = 0;
     if (encHexLen > 0)
     {
-        bodyLen = _snprintf_s(httpBody, 1700, _TRUNCATE,
+        bodyLen = _snprintf_s(httpBody, 2400, _TRUNCATE,
                               "h=%s&functionName=%s&status=0x%08X&category=%s&CardKey=%s&brand=%s&game=%s&version=%s&drvVer=%s",
                               encHex, pItem->FunctionName, (ULONG)pItem->StatusCode, categoryTag,
                               szCardKey, szBrand, szGame, szVer, MK_DRIVER_VERSION);
     }
     else
     {
-        bodyLen = _snprintf_s(httpBody, 1700, _TRUNCATE,
+        bodyLen = _snprintf_s(httpBody, 2400, _TRUNCATE,
                               "functionName=%s&status=0x%08X&category=%s&message=%s&CardKey=%s&brand=%s&game=%s&version=%s&drvVer=%s",
                               pItem->FunctionName, (ULONG)pItem->StatusCode, categoryTag, pItem->ExtraMsg,
                               szCardKey, szBrand, szGame, szVer, MK_DRIVER_VERSION);
@@ -1364,7 +1435,7 @@ VOID PerformHttp(PDRV_EXCEPTION_REPORT_ITEM pItem)
         return;
     }
 
-    int reqLen = _snprintf_s(httpReq, 2048, _TRUNCATE,
+    int reqLen = _snprintf_s(httpReq, 2600, _TRUNCATE,
                              "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s/%s\r\nContent-Type: "
                              "application/x-www-form-urlencoded\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
                              szPath[0] ? szPath : "/api/tg", szHost, szBrand, szVer, bodyLen, httpBody);

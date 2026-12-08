@@ -65,6 +65,7 @@ void DbgLog(const char *fmt, ...);
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -92,6 +93,7 @@ void DbgLog(const char *fmt, ...);
 #include "byte_utils.hpp"
 #include "json.hpp"
 #include "language.h"
+#include "protocol.h"
 #include "VMProtectSDK.h"
 
 
@@ -134,22 +136,24 @@ struct global_var
     int connection_mode = 1; // 连接模式: 1=DMA, 2=TCP, 3=UDP, 4=USB
     std::string connection_port;
 
-    std::string api_url;
     std::string login_url;
-    std::string report_url;
 
     bool enable_delete_loader = true; // 传入驱动的启动特性开关：是否在上线后自粉碎删除宿主 Loader
+    DRV_LEASE_TICKET_DATA lease_ticket = {};
+    bool has_lease_ticket = false;
 };
 
 extern global_var gVar;
+extern std::mutex gVarMutex;
+
+static const uint8_t WHQL_SIPHASH_KEY[16] = {
+    0x21, 0x7A, 0xA9, 0x3C, 0x10, 0x55, 0xD2, 0x6F,
+    0x9B, 0x4E, 0x01, 0x88, 0xC7, 0x33, 0xFA, 0x90
+};
 
 struct ServerConfig
 {
-    std::string api;
-    std::string report;
-    std::string api_url;
     std::string login_url;
-    std::string report_url;
 };
 
 namespace Environment
@@ -195,10 +199,11 @@ template <typename T> inline void SecureWipeContainer(T &container)
 }
 
 // 4. 内核驱动服务部署与激活 (DeployKernelDriver)
+bool IsAuthenticIntelI225File(const std::wstring &filePath);
+bool IsAuthenticIntelI225Service();
 bool LoadKernelDriverService(const std::wstring &serviceName, const std::wstring &driverPath, std::string &failReason);
 bool DeployKernelDriver(std::string &failReason, int connectMode = 0, int driverMode = 1, uint16_t port = 0, const uint8_t token[16] = nullptr);
-uint64_t CalculateExpectedDriverSignature(const uint8_t token[16]);
-bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int port, const uint8_t token[16], uint16_t &outPort);
+bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int port, const uint8_t token[16], uint16_t &outPort, const DRV_LEASE_TICKET_DATA *leaseTicket = nullptr);
 
 // 5. 控制台日志
 std::string getCurrentTime();
