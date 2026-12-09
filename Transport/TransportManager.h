@@ -109,6 +109,7 @@ class TransportManager
     static VOID StopServer(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar);
     static VOID GetStatus(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _Out_ PMK_SERVER_STATUS pStatus);
     static VOID SetConfiguredMode(MK_SERVER_MODE Mode);
+    static VOID NotifyModeStopped(MK_SERVER_MODE Mode);
     static MK_SERVER_MODE GetActiveMode(VOID);
     static BOOLEAN IsUsbMode(VOID);
     static ULONG GetDiscoveredClientIp(VOID);

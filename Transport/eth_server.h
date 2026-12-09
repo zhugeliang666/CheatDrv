@@ -20,11 +20,16 @@
 #define MK_ETH_SLICE_MAGIC              0x53485445    // 'ETHS'
 #define MK_ETH_POOL_TAG                 'MthE'
 #define MK_ETH_TX_POOL_COUNT            1024
+#define MK_ETH_TX_BITMAP_WORDS          (MK_ETH_TX_POOL_COUNT / 64)
 #define MK_ETH_FRAME_BUF_STRIDE         2048
 #define MK_ETH_SEND_BATCH_SIZE          32
 #define MK_ETH_RX_SLOTS                 8
 #define MK_ETH_RX_LARGE_SLOTS           2
 #define MK_ETH_RX_SMALL_SLOT_SIZE       0x10000       // 64KB 请求槽（可容纳 1300+ 页 READSCATTER_REQ）
+#define MK_ETH_REPLAY_CACHE_SIZE        16
+#define MK_ETH_REPLAY_WINDOW_100NS      5000000ULL    // 500ms 完成帧去重窗口（100ns 单位）
+#define MK_ETH_RX_STALE_TIMEOUT_100NS   500000ULL     // 50ms 僵尸槽淘汰窗口（单调 InterruptTime）
+#define MK_ETH_IDLE_CONN_TIMEOUT_100NS  30000000ULL   // 3s 无收包自动回落 ActiveConnections
 
 #define MK_ETH_FLAG_REQUEST             0x0001
 #define MK_ETH_FLAG_RESPONSE            0x0002
@@ -58,7 +63,9 @@ typedef struct _MK_ETH_ADAPTER_BINDING
     LIST_ENTRY Link;
     NDIS_HANDLE BindingHandle;
     UCHAR LocalMac[6];
-    BOOLEAN fActive;
+    volatile BOOLEAN fActive;
+    volatile LONG RefCount;
+    KEVENT ReleaseEvent;
     KEVENT OpenCompleteEvent;
     NDIS_STATUS OpenStatus;
     KEVENT CloseCompleteEvent;
@@ -66,9 +73,10 @@ typedef struct _MK_ETH_ADAPTER_BINDING
     NDIS_STATUS OidStatus;
 } MK_ETH_ADAPTER_BINDING, *PMK_ETH_ADAPTER_BINDING;
 
-typedef struct _MK_ETH_TX_SLOT
+// 常驻 TX 槽只读元数据（占用状态由 MK_ETH_SERVER.TxFreeBitmap 承担，彻底消除 32B 伪共享）
+typedef struct DECLSPEC_CACHEALIGN _MK_ETH_TX_SLOT
 {
-    volatile LONG fInUse;
+    ULONG SlotIdx;
     PUCHAR pFrameBuf;
     PMDL pMdl;
     PNET_BUFFER_LIST pNbl;
@@ -77,6 +85,14 @@ typedef struct _MK_ETH_TX_SLOT
 #define MK_ETH_RX_SLOT_IDLE       0
 #define MK_ETH_RX_SLOT_READY      1
 #define MK_ETH_RX_SLOT_PROCESSING 2
+
+typedef struct _MK_ETH_REPLAY_ENTRY
+{
+    ULONG dwSequence;
+    UCHAR ClientMac[6];
+    USHORT Valid;
+    ULONG64 CompletedTime100ns;
+} MK_ETH_REPLAY_ENTRY, *PMK_ETH_REPLAY_ENTRY;
 
 typedef struct _MK_ETH_RX_SLOT
 {
@@ -87,7 +103,7 @@ typedef struct _MK_ETH_RX_SLOT
     ULONG cbCurrent;
     ULONG cbSliceStride;
     ULONG dwSequence;
-    ULONG64 LastTouchTsc;
+    ULONG64 LastTouchTime100ns;
     ULONG cSlicesReceived;
     USHORT cSlicesExpected;
     UCHAR ClientMac[6];
@@ -99,8 +115,7 @@ typedef struct _MK_ETH_SERVER
 {
     MACHENIKE_KERNEL_INTERFACE *UserVar;
     volatile BOOLEAN fRunning;
-    volatile LONG cRxReady;
-    volatile BOOLEAN fWorkerSpinning;
+    volatile BOOLEAN fDmInitialized;
     NDIS_HANDLE ProtocolHandle;
     NDIS_HANDLE NblPoolHandle;
     LIST_ENTRY AdapterList;
@@ -113,19 +128,28 @@ typedef struct _MK_ETH_SERVER
 
     KEVENT WorkerExitEvent;
     KEVENT WorkerWakeEvent;
+    KEVENT TxDrainEvent;
     PVOID pWorkerThread;
 
+    // 64B 缓存行隔离高频跨核共享热字段（消除 RFO 伪共享）
+    DECLSPEC_CACHEALIGN volatile LONG cRxReady;
+    DECLSPEC_CACHEALIGN volatile BOOLEAN fWorkerSpinning;
+    DECLSPEC_CACHEALIGN volatile LONG ActiveConnections;
+    DECLSPEC_CACHEALIGN volatile LONG cTxInFlight;
+    DECLSPEC_CACHEALIGN volatile LONG64 TxFreeBitmap[MK_ETH_TX_BITMAP_WORDS];
+    DECLSPEC_CACHEALIGN KSPIN_LOCK RecvLock;
+
+    ULONG64 LastRxActivity100ns;
     MK_ETH_RX_SLOT RxSlots[MK_ETH_RX_SLOTS];
     ULONG RxNextConsumeIdx;
+    MK_ETH_REPLAY_ENTRY ReplayCache[MK_ETH_REPLAY_CACHE_SIZE];
+    ULONG ReplayCacheCursor;
 
     PUCHAR pDirectOutBuf;
-    KSPIN_LOCK RecvLock;
 
-    ULONG TxSlotCursor;
+    ULONG TxBitmapCursor;
     PUCHAR pTxFrameMemory;
     MK_ETH_TX_SLOT TxSlots[MK_ETH_TX_POOL_COUNT];
-
-    volatile LONG ActiveConnections;
 } MK_ETH_SERVER, *PMK_ETH_SERVER;
 
 extern MK_ETH_SERVER g_EthServer;

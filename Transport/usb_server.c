@@ -7,35 +7,14 @@
 #include "usb_server.h"
 
 #if ENABLE_TRANSPORT_MODES
-#define IOCTL_WINUSB_READ_PIPE 0x0350401E
-#define IOCTL_WINUSB_WRITE_PIPE 0x03508021
-#define IOCTL_WINUSB_FLUSH_PIPE 0x03504048
-#define IOCTL_WINUSB_RESET_PIPE 0x0350C024
-#define IOCTL_WINUSB_ABORT_PIPE 0x0350C028
-
-#ifdef KeClearEvent
-#undef KeClearEvent
-#endif
-#define KeClearEvent(Event)                                                                                                                \
-    do                                                                                                                                     \
-    {                                                                                                                                      \
-        if (UserVar && UserVar->Func.KeClearEvent)                                                                                         \
-            UserVar->Func.KeClearEvent(Event);                                                                                             \
-    } while (0)
-
 #ifdef KeGetCurrentIrql
 #undef KeGetCurrentIrql
 #endif
 #define KeGetCurrentIrql() ((KIRQL)__readcr8())
 MK_USB_SERVER g_UsbServer = {0};
 
-/*
- * 无头物理页分配辅助原语（零 PoolBigPageTable 登记）：
- * 使用 MmAllocatePagesForMdl 直接向 MiAllocatePagesForMdl 索取游离物理页，
- * 并通过 MmMapLockedPagesSpecifyCache 映射至 System PTE 区间。
- * 单槽 0x110000 (272 页) 的 MDL 头部仅 2224 字节 (< 4KB)，连 MDL 结构本身也落入 Small Pool。
- */
-static PUCHAR UsbServer_AllocHeadlessBuffer(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ SIZE_T cbSize, _Out_ PMDL *ppPagesMdl)
+static PUCHAR UsbServer_AllocHeadlessBuffer(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ SIZE_T cbSize,
+                                            _In_ BOOLEAN fZeroInit, _Out_ PMDL *ppPagesMdl)
 {
     if (ppPagesMdl)
         *ppPagesMdl = NULL;
@@ -70,7 +49,7 @@ static PUCHAR UsbServer_AllocHeadlessBuffer(_In_ MACHENIKE_KERNEL_INTERFACE *Use
         return NULL;
     }
 
-    if (UserVar->Func.RtlZeroMemory)
+    if (fZeroInit && UserVar->Func.RtlZeroMemory)
         UserVar->Func.RtlZeroMemory(pVa, cbAligned);
 
     *ppPagesMdl = pMdl;
@@ -94,7 +73,23 @@ static VOID UsbServer_FreeFastBuffers(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
     if (!UserVar)
         return;
 
-    for (int i = 0; i < 2; i++)
+    for (ULONG i = 0; i < USBHUB_RECV_SLOT_COUNT; i++)
+    {
+        if (g_UsbServer.pRecvMdlSlot[i])
+        {
+            if (UserVar->Func.IoFreeMdl)
+                UserVar->Func.IoFreeMdl(g_UsbServer.pRecvMdlSlot[i]);
+            g_UsbServer.pRecvMdlSlot[i] = NULL;
+        }
+        if (g_UsbServer.pRecvPagesMdlSlot[i])
+        {
+            UsbServer_FreeHeadlessBuffer(UserVar, g_UsbServer.pRecvBufSlot[i], g_UsbServer.pRecvPagesMdlSlot[i]);
+            g_UsbServer.pRecvPagesMdlSlot[i] = NULL;
+            g_UsbServer.pRecvBufSlot[i] = NULL;
+        }
+    }
+
+    for (ULONG i = 0; i < USBHUB_SEND_SLOT_COUNT; i++)
     {
         if (g_UsbServer.pSendMdlSlot[i])
         {
@@ -102,27 +97,11 @@ static VOID UsbServer_FreeFastBuffers(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
                 UserVar->Func.IoFreeMdl(g_UsbServer.pSendMdlSlot[i]);
             g_UsbServer.pSendMdlSlot[i] = NULL;
         }
-        if (g_UsbServer.pRecvMdlSlot[i])
-        {
-            if (UserVar->Func.IoFreeMdl)
-                UserVar->Func.IoFreeMdl(g_UsbServer.pRecvMdlSlot[i]);
-            g_UsbServer.pRecvMdlSlot[i] = NULL;
-        }
-    }
-
-    for (int i = 0; i < 2; i++)
-    {
         if (g_UsbServer.pSendPagesMdlSlot[i])
         {
             UsbServer_FreeHeadlessBuffer(UserVar, g_UsbServer.pSendBufSlot[i], g_UsbServer.pSendPagesMdlSlot[i]);
             g_UsbServer.pSendPagesMdlSlot[i] = NULL;
             g_UsbServer.pSendBufSlot[i] = NULL;
-        }
-        if (g_UsbServer.pRecvPagesMdlSlot[i])
-        {
-            UsbServer_FreeHeadlessBuffer(UserVar, g_UsbServer.pRecvBufSlot[i], g_UsbServer.pRecvPagesMdlSlot[i]);
-            g_UsbServer.pRecvPagesMdlSlot[i] = NULL;
-            g_UsbServer.pRecvBufSlot[i] = NULL;
         }
     }
 
@@ -137,294 +116,107 @@ static VOID UsbServer_FreeFastBuffers(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
     g_UsbServer.pFastRecvBuf = NULL;
 }
 
-#pragma pack(push, 1)
-typedef struct _WINUSB_PIPE_PARAM
+static VOID UsbServer_WaitStopOrDelay(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ ULONG DelayMs)
 {
-    UCHAR InterfaceNumber; // 0x00: 接口编号 (必须为 0)
-    UCHAR PipeId;          // 0x01: 管道端点 ID (例如 0x89, 0x08)
-} WINUSB_PIPE_PARAM;
-#pragma pack(pop)
+    if (!UserVar || !UserVar->Func.KeWaitForSingleObject || DelayMs == 0)
+        return;
+    LARGE_INTEGER Timeout;
+    Timeout.QuadPart = -10LL * 1000LL * (LONGLONG)DelayMs;
+    UserVar->Func.KeWaitForSingleObject(&g_UsbServer.StopEvent, Executive, KernelMode, FALSE, &Timeout);
+}
 
-static VOID UsbServer_AbortPipe(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ HANDLE hDev, _In_ UCHAR pipeId)
+static NTSTATUS UsbServer_DrainWriteSlots(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
 {
-    if (!UserVar)
+    NTSTATUS firstErr = STATUS_SUCCESS;
+    for (ULONG s = 0; s < USBHUB_SEND_SLOT_COUNT; s++)
     {
-        return;
+        NTSTATUS st = UsbHub_WaitWriteSlot(UserVar, s, NULL);
+        if (!NT_SUCCESS(st) && NT_SUCCESS(firstErr))
+        {
+            firstErr = st;
+        }
     }
+    return firstErr;
+}
 
-    if (g_UsbServer.fHubMode)
+static VOID UsbServer_RecoverOutPipe(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _Inout_ PULONG pConsecWriteErrors)
+{
+    UsbServer_DrainWriteSlots(UserVar);
+    // ADR-0154: 先 FlushPipe (ABORT_PIPE) 再 ResetPipe (SYNC_RESET_PIPE_AND_CLEAR_STALL)
+    UsbHub_AbortPipe(UserVar, FALSE);
+    UsbHub_ResetPipe(UserVar, FALSE);
+    if (pConsecWriteErrors)
     {
-        BOOLEAN bIsIn = (pipeId & 0x80) != 0;
-        DBG("UsbServer_AbortPipe: [USBHUB] Aborting Pipe 0x%02X...", pipeId);
-        UsbHub_AbortPipe(UserVar, bIsIn);
-        return;
-    }
-
-    if (!hDev)
-    {
-        return;
-    }
-
-    PFILE_OBJECT pFileObj = (g_UsbServer.hDevice == hDev && g_UsbServer.pFileObj) ? g_UsbServer.pFileObj : NULL;
-    if (pFileObj)
-    {
-        KeClearEvent(&pFileObj->Event);
-    }
-    IO_STATUS_BLOCK iosb = {0};
-    WINUSB_PIPE_PARAM pipeParam = {0, pipeId};
-    NTSTATUS status =
-        UserVar->Func.ZwDeviceIoControlFile(hDev, NULL, NULL, NULL, &iosb, IOCTL_WINUSB_ABORT_PIPE, &pipeParam, sizeof(pipeParam), NULL, 0);
-    if (status == STATUS_PENDING && pFileObj)
-    {
-        UserVar->Func.KeWaitForSingleObject(&pFileObj->Event, Executive, KernelMode, FALSE, NULL);
+        (*pConsecWriteErrors)++;
     }
 }
 
-static NTSTATUS UsbServer_ReadPipe(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ HANDLE hDev, _In_ UCHAR pipeId, _Out_ PVOID pBuf,
-                                   _In_ ULONG cbBuf, _Out_opt_ PULONG pcbRead)
+static BOOLEAN UsbServer_FlushSendSlot(
+    _In_    MACHENIKE_KERNEL_INTERFACE *UserVar,
+    _Inout_ PULONG pCurSlot,
+    _Inout_ PUCHAR *ppCurSendBuf,
+    _Inout_ PMDL *ppCurSendMdl,
+    _Inout_ PULONG pcbSendTotal,
+    _Inout_ PULONG pcbBatchWireSend,
+    _Inout_ PULONG64 pTscSendWait,
+    _Inout_ PBOOLEAN pfBatchFallback,
+    _Inout_ PULONG pConsecWriteErrors)
 {
-    if (!UserVar || !pBuf || cbBuf == 0)
+    ULONG cbSend = *pcbSendTotal;
+    if (cbSend == 0)
+        return TRUE;
+
+    PUCHAR pBuf = *ppCurSendBuf;
+    PMDL pMdl = *ppCurSendMdl;
+    if (!pBuf || !pMdl)
     {
-        return STATUS_INVALID_PARAMETER;
+        *pcbSendTotal = 0;
+        return FALSE;
     }
 
-    if (pcbRead)
+    // USB-X-02: 单槽有效上限 USB_SERVER_SLOT_USABLE_SIZE 恒为尾标预留 12B，杜绝满槽漏尾标
+    if ((cbSend & 0x1FF) == 0 && (cbSend + USB_SERVER_HEADER_SIZE <= USB_SERVER_SLOT_SIZE))
     {
-        *pcbRead = 0;
+        *(PULONG64)(pBuf + cbSend + 0) = 0;
+        *(PULONG)(pBuf + cbSend + 8) = 0;
+        cbSend += USB_SERVER_HEADER_SIZE;
     }
 
-    if (g_UsbServer.fHubMode)
+    ULONG64 tSend0 = MK_PERF_RDTSC();
+    NTSTATUS status = UsbHub_BulkWriteAsync(UserVar, *pCurSlot, pBuf, pMdl, cbSend);
+    if (!NT_SUCCESS(status))
     {
-        return UsbHub_BulkRead(UserVar, pBuf, cbBuf, 500, FALSE, pcbRead);
+        *pfBatchFallback = TRUE;
+        ULONG cbWritten = 0;
+        status = UsbHub_BulkWrite(UserVar, pBuf, cbSend, &cbWritten);
     }
 
-    if (!hDev)
+    BOOLEAN fOk = TRUE;
+    if (NT_SUCCESS(status))
     {
-        return STATUS_INVALID_HANDLE;
+        *pcbBatchWireSend += cbSend;
+        if (pConsecWriteErrors)
+            *pConsecWriteErrors = 0;
+    }
+    else
+    {
+        fOk = FALSE;
+        UsbServer_RecoverOutPipe(UserVar, pConsecWriteErrors);
     }
 
-    PFILE_OBJECT pFileObj = (g_UsbServer.hDevice == hDev && g_UsbServer.pFileObj) ? g_UsbServer.pFileObj : NULL;
-    BOOLEAN fNeedDeref = FALSE;
-
-    if (!pFileObj)
+    *pCurSlot = (*pCurSlot + 1) & (USBHUB_SEND_SLOT_COUNT - 1);
+    NTSTATUS waitSt = UsbHub_WaitWriteSlot(UserVar, *pCurSlot, NULL);
+    if (!NT_SUCCESS(waitSt))
     {
-        NTSTATUS refStatus = UserVar->Func.ObReferenceObjectByHandle(hDev, EVENT_ALL_ACCESS, NULL, KernelMode, (PVOID *)&pFileObj, NULL);
-        if (NT_SUCCESS(refStatus) && pFileObj)
-        {
-            fNeedDeref = TRUE;
-        }
+        fOk = FALSE;
+        UsbServer_RecoverOutPipe(UserVar, pConsecWriteErrors);
     }
 
-    if (pFileObj)
-    {
-        KeClearEvent(&pFileObj->Event);
-    }
-
-    IO_STATUS_BLOCK iosb = {0};
-    WINUSB_PIPE_PARAM pipeParam = {0, pipeId};
-
-    NTSTATUS status = UserVar->Func.ZwDeviceIoControlFile(hDev, NULL, NULL, NULL, &iosb, IOCTL_WINUSB_READ_PIPE, &pipeParam,
-                                                          sizeof(pipeParam), pBuf, cbBuf);
-
-    if (status == STATUS_PENDING)
-    {
-        if (pFileObj)
-        {
-            LARGE_INTEGER Timeout;
-            Timeout.QuadPart = -10 * 1000 * 500; // 500ms 守护超时
-            while (g_UsbServer.fRunning)
-            {
-                status = UserVar->Func.KeWaitForSingleObject(&pFileObj->Event, Executive, KernelMode, FALSE, &Timeout);
-                if (status == STATUS_TIMEOUT)
-                {
-                    if (!g_UsbServer.fRunning)
-                    {
-                        UsbServer_AbortPipe(UserVar, hDev, pipeId);
-                        status = STATUS_CANCELLED;
-                        break;
-                    }
-                    continue;
-                }
-                if (status == STATUS_SUCCESS)
-                {
-                    status = iosb.Status;
-                    break;
-                }
-                break;
-            }
-        }
-    }
-
-    if (fNeedDeref && pFileObj)
-    {
-        UserVar->Func.ObfDereferenceObject(pFileObj);
-    }
-
-    if (status == STATUS_SUCCESS && pcbRead)
-    {
-        *pcbRead = (ULONG)iosb.Information;
-    }
-
-    return status;
-}
-
-static NTSTATUS UsbServer_WritePipe(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ HANDLE hDev, _In_ UCHAR pipeId, _In_ PVOID pBuf,
-                                    _In_ ULONG cbBuf, _Out_opt_ PULONG pcbWritten)
-{
-    if (!UserVar || !pBuf || cbBuf == 0)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (pcbWritten)
-    {
-        *pcbWritten = 0;
-    }
-
-    if (g_UsbServer.fHubMode)
-    {
-        return UsbHub_BulkWrite(UserVar, pBuf, cbBuf, pcbWritten);
-    }
-
-    if (!hDev)
-    {
-        return STATUS_INVALID_HANDLE;
-    }
-
-    PFILE_OBJECT pFileObj = (g_UsbServer.hDevice == hDev && g_UsbServer.pFileObj) ? g_UsbServer.pFileObj : NULL;
-    BOOLEAN fNeedDeref = FALSE;
-
-    if (!pFileObj)
-    {
-        NTSTATUS refStatus = UserVar->Func.ObReferenceObjectByHandle(hDev, EVENT_ALL_ACCESS, NULL, KernelMode, (PVOID *)&pFileObj, NULL);
-        if (NT_SUCCESS(refStatus) && pFileObj)
-        {
-            fNeedDeref = TRUE;
-        }
-    }
-
-    ULONG cbTotalWritten = 0;
-    PUCHAR pCur = (PUCHAR)pBuf;
-    NTSTATUS status = STATUS_SUCCESS;
-    const ULONG CHUNK_SIZE = 1024 * 1024;
-
-    while (cbTotalWritten < cbBuf && g_UsbServer.fRunning)
-    {
-        ULONG cbChunk = min(cbBuf - cbTotalWritten, CHUNK_SIZE);
-        IO_STATUS_BLOCK iosb = {0};
-        WINUSB_PIPE_PARAM pipeParam = {0, pipeId};
-
-        if (pFileObj)
-        {
-            KeClearEvent(&pFileObj->Event);
-        }
-
-        status = UserVar->Func.ZwDeviceIoControlFile(hDev, NULL, NULL, NULL, &iosb, IOCTL_WINUSB_WRITE_PIPE, &pipeParam, sizeof(pipeParam),
-                                                     pCur + cbTotalWritten, cbChunk);
-
-        if (status == STATUS_PENDING && pFileObj)
-        {
-            status = UserVar->Func.KeWaitForSingleObject(&pFileObj->Event, Executive, KernelMode, FALSE, NULL);
-            if (status == STATUS_SUCCESS)
-            {
-                status = iosb.Status;
-            }
-        }
-
-        if (!NT_SUCCESS(status))
-        {
-            break;
-        }
-
-        ULONG cbThisWrite = (ULONG)iosb.Information;
-        if (cbThisWrite == 0)
-        {
-            status = STATUS_UNSUCCESSFUL;
-            break;
-        }
-
-        cbTotalWritten += cbThisWrite;
-    }
-
-    if (fNeedDeref && pFileObj)
-    {
-        UserVar->Func.ObfDereferenceObject(pFileObj);
-    }
-
-    if (pcbWritten)
-    {
-        *pcbWritten = cbTotalWritten;
-    }
-
-    return (cbTotalWritten == cbBuf) ? STATUS_SUCCESS : (NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status);
-}
-
-static VOID UsbServer_FlushPipe(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ HANDLE hDev, _In_ UCHAR pipeId)
-{
-    if (!UserVar)
-    {
-        return;
-    }
-
-    if (g_UsbServer.fHubMode)
-    {
-        BOOLEAN bIsIn = (pipeId & 0x80) != 0;
-        UsbHub_AbortPipe(UserVar, bIsIn);
-        return;
-    }
-
-    if (!hDev)
-    {
-        return;
-    }
-
-    PFILE_OBJECT pFileObj = (g_UsbServer.hDevice == hDev && g_UsbServer.pFileObj) ? g_UsbServer.pFileObj : NULL;
-    if (pFileObj)
-    {
-        KeClearEvent(&pFileObj->Event);
-    }
-    IO_STATUS_BLOCK iosb = {0};
-    WINUSB_PIPE_PARAM pipeParam = {0, pipeId};
-    NTSTATUS status =
-        UserVar->Func.ZwDeviceIoControlFile(hDev, NULL, NULL, NULL, &iosb, IOCTL_WINUSB_FLUSH_PIPE, &pipeParam, sizeof(pipeParam), NULL, 0);
-    if (status == STATUS_PENDING && pFileObj)
-    {
-        UserVar->Func.KeWaitForSingleObject(&pFileObj->Event, Executive, KernelMode, FALSE, NULL);
-    }
-}
-
-static VOID UsbServer_ResetPipe(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ HANDLE hDev, _In_ UCHAR pipeId)
-{
-    if (!UserVar)
-    {
-        return;
-    }
-
-    if (g_UsbServer.fHubMode)
-    {
-        BOOLEAN bIsIn = (pipeId & 0x80) != 0;
-        UsbHub_ResetPipe(UserVar, bIsIn);
-        return;
-    }
-
-    if (!hDev)
-    {
-        return;
-    }
-
-    PFILE_OBJECT pFileObj = (g_UsbServer.hDevice == hDev && g_UsbServer.pFileObj) ? g_UsbServer.pFileObj : NULL;
-    if (pFileObj)
-    {
-        KeClearEvent(&pFileObj->Event);
-    }
-    IO_STATUS_BLOCK iosb = {0};
-    WINUSB_PIPE_PARAM pipeParam = {0, pipeId};
-    NTSTATUS status =
-        UserVar->Func.ZwDeviceIoControlFile(hDev, NULL, NULL, NULL, &iosb, IOCTL_WINUSB_RESET_PIPE, &pipeParam, sizeof(pipeParam), NULL, 0);
-    if (status == STATUS_PENDING && pFileObj)
-    {
-        UserVar->Func.KeWaitForSingleObject(&pFileObj->Event, Executive, KernelMode, FALSE, NULL);
-    }
+    *ppCurSendBuf = g_UsbServer.pSendBufSlot[*pCurSlot];
+    *ppCurSendMdl = g_UsbServer.pSendMdlSlot[*pCurSlot];
+    *pcbSendTotal = 0;
+    *pTscSendWait += (MK_PERF_RDTSC() - tSend0);
+    return fOk;
 }
 
 static NTSTATUS UsbServer_AutoDetectDeviceAndPipes(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_SERVER_START_PARAMS pParams,
@@ -434,15 +226,10 @@ static NTSTATUS UsbServer_AutoDetectDeviceAndPipes(_In_ MACHENIKE_KERNEL_INTERFA
                                                    _In_ BOOLEAN bQuiet);
 
 static BOOLEAN UsbServer_FindResyncFrame(_In_reads_bytes_(cbTail) const UCHAR *pBuf, _In_ ULONG cbTail,
-                                            _In_ ULONG cbStart, _Out_ PULONG pFound)
+                                         _In_ ULONG cbStart, _Out_ PULONG pFound)
 {
-    if (!pBuf || !pFound || cbTail < USB_SERVER_HEADER_SIZE + sizeof(LEECHRPC_MSG_HDR))
-    {
-        return FALSE;
-    }
-
     ULONG cbMinimum = USB_SERVER_HEADER_SIZE + sizeof(LEECHRPC_MSG_HDR);
-    if (cbStart >= cbTail || cbTail - cbStart < cbMinimum)
+    if (!pBuf || !pFound || cbTail < cbMinimum || cbStart >= cbTail || cbTail - cbStart < cbMinimum)
     {
         return FALSE;
     }
@@ -450,24 +237,29 @@ static BOOLEAN UsbServer_FindResyncFrame(_In_reads_bytes_(cbTail) const UCHAR *p
     ULONG cbLastCandidate = cbTail - cbMinimum;
     for (ULONG pos = cbStart; pos <= cbLastCandidate; ++pos)
     {
+        // 优先锚定 32 位 LEECHRPC_MSGMAGIC 加速过滤绝大多数噪声字节
+        if (*(PULONG)(pBuf + pos + USB_SERVER_HEADER_SIZE) != LEECHRPC_MSGMAGIC)
+        {
+            continue;
+        }
         if (*(PULONG64)(pBuf + pos) == 0)
         {
             continue;
         }
 
         ULONG cbPayload = *(PULONG)(pBuf + pos + 8);
-        if (cbPayload < sizeof(LEECHRPC_MSG_HDR) || cbPayload > USB_SERVER_MAX_MSG_SIZE)
+        if (cbPayload < sizeof(LEECHRPC_MSG_HDR) || cbPayload > USB_SERVER_SLOT_USABLE_SIZE)
         {
             continue;
         }
+        // ADR-0185: 严格保留完整帧边界校验，防假阳性误同步
         if (cbPayload > cbTail - pos - USB_SERVER_HEADER_SIZE)
         {
             continue;
         }
 
         PLEECHRPC_MSG_HDR pHdr = (PLEECHRPC_MSG_HDR)(pBuf + pos + USB_SERVER_HEADER_SIZE);
-        if (pHdr->dwMagic != LEECHRPC_MSGMAGIC || pHdr->cbMsg != cbPayload ||
-            pHdr->tpMsg <= LEECHRPC_MSGTYPE_NA || pHdr->tpMsg > LEECHRPC_MSGTYPE_MAX)
+        if (pHdr->cbMsg != cbPayload || pHdr->tpMsg <= LEECHRPC_MSGTYPE_NA || pHdr->tpMsg > LEECHRPC_MSGTYPE_MAX)
         {
             continue;
         }
@@ -486,6 +278,12 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
         return;
     }
 
+    // US-P0-1: 入口立判 fRunning，防止停机窗口进入控制 URB 阻塞
+    if (!g_UsbServer.fRunning)
+    {
+        goto worker_exit;
+    }
+
     if (UserVar->Func.KeSetPriorityThread)
     {
         UserVar->Func.KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
@@ -499,23 +297,24 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
     UCHAR currentIn = g_UsbServer.PipeIn;
     UCHAR currentOut = g_UsbServer.PipeOut;
 
-    // 启动前先重置并刷新硬件端点与 FIFO，清除跨会话残留的 Data Toggle 失步与 Halted 状态
-    UsbServer_ResetPipe(UserVar, g_UsbServer.hDevice, currentIn);
-    UsbServer_ResetPipe(UserVar, g_UsbServer.hDevice, currentOut);
-    UsbServer_FlushPipe(UserVar, g_UsbServer.hDevice, currentIn);
-    UsbServer_FlushPipe(UserVar, g_UsbServer.hDevice, currentOut);
+    // US-P2-5 (ADR-0154): 启动前严格按先 FlushPipe (ABORT_PIPE) 再 ResetPipe (SYNC_RESET_PIPE_AND_CLEAR_STALL) 重置双管
+    UsbHub_AbortPipe(UserVar, TRUE);
+    UsbHub_AbortPipe(UserVar, FALSE);
+    UsbHub_ResetPipe(UserVar, TRUE);
+    UsbHub_ResetPipe(UserVar, FALSE);
 
     ULONG curSlot = 0;
     ULONG curRecvSlot = 0;
-    BOOLEAN fRecvSlotPosted[2] = {FALSE, FALSE};
+    BOOLEAN fRecvSlotPosted[USBHUB_RECV_SLOT_COUNT] = {FALSE, FALSE};
     ULONG cbRemain = 0;
     ULONG cbPendingRead = 0;
     ULONG consecErrors = 0;
+    ULONG consecWriteErrors = 0;
+    ULONG consecZeroReads = 0;
     ULONG consecFrameSyncFailures = 0;
 
-    // Hub 模式启动/重连后用短超时读取一次：有数据则交给同一解析器，不丢弃合法帧；
-    // 超时表示当前 FIFO 已空，随后进入双缓冲常驻 IRP 预挂接读取。
-    if (g_UsbServer.fHubMode && g_UsbServer.pRecvBufSlot[0])
+    // 启动后用短超时排空一次硬件 FIFO：有数据则交给同一解析器，不丢弃合法帧
+    if (g_UsbServer.fRunning && g_UsbServer.fHubMode && g_UsbServer.pRecvBufSlot[0])
     {
         NTSTATUS drainStatus = UsbHub_BulkRead(UserVar, g_UsbServer.pRecvBufSlot[0], USB_SERVER_SLOT_SIZE, 20, TRUE, &cbPendingRead);
         if (!NT_SUCCESS(drainStatus) && drainStatus != STATUS_TIMEOUT)
@@ -529,6 +328,8 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
     {
         ULONG cbFastRead = 0;
         NTSTATUS status = STATUS_SUCCESS;
+        ULONG consumedRecvSlot = 0;
+        BOOLEAN fNeedRepostConsumed = FALSE;
         PUCHAR pActiveBuf = g_UsbServer.pRecvBufSlot[0];
         ULONG64 tscRecv0 = MK_PERF_RDTSC();
 
@@ -537,70 +338,66 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
             cbFastRead = cbPendingRead;
             cbPendingRead = 0;
             pActiveBuf = g_UsbServer.pRecvBufSlot[0];
-            if (g_UsbServer.fHubMode && g_UsbServer.pRecvMdlSlot[1] && !fRecvSlotPosted[1])
+            consumedRecvSlot = 0;
+            fNeedRepostConsumed = TRUE;
+            // US-P2-1: 提前预挂接对侧槽 1，进入稳态后恒定双槽在飞
+            if (!fRecvSlotPosted[1])
             {
                 if (NT_SUCCESS(UsbHub_BulkReadAsync(UserVar, 1, g_UsbServer.pRecvBufSlot[1], g_UsbServer.pRecvMdlSlot[1],
                                                     USB_SERVER_SLOT_SIZE)))
                 {
                     fRecvSlotPosted[1] = TRUE;
-                    curRecvSlot = 1;
                 }
             }
-        }
-        // ★★★ 双缓冲异步预挂接直读：等待当前槽位完成并立刻预挂接对侧槽位，xHCI DMA 与 CPU RPC 100% 重叠 ★★★
-        else if (g_UsbServer.fHubMode && g_UsbServer.pRecvMdlSlot[0] && g_UsbServer.pRecvMdlSlot[1])
-        {
-            ULONG slotToConsume = curRecvSlot;
-            if (!fRecvSlotPosted[slotToConsume])
-            {
-                status = UsbHub_BulkReadAsync(UserVar, slotToConsume, g_UsbServer.pRecvBufSlot[slotToConsume],
-                                              g_UsbServer.pRecvMdlSlot[slotToConsume], USB_SERVER_SLOT_SIZE);
-                if (NT_SUCCESS(status))
-                {
-                    fRecvSlotPosted[slotToConsume] = TRUE;
-                }
-            }
-            if (NT_SUCCESS(status))
-            {
-                status = UsbHub_WaitReadSlot(UserVar, slotToConsume, &cbFastRead);
-                fRecvSlotPosted[slotToConsume] = FALSE;
-                if (NT_SUCCESS(status) && g_UsbServer.fRunning)
-                {
-                    ULONG nextSlot = 1 - slotToConsume;
-                    if (!fRecvSlotPosted[nextSlot])
-                    {
-                        if (NT_SUCCESS(UsbHub_BulkReadAsync(UserVar, nextSlot, g_UsbServer.pRecvBufSlot[nextSlot],
-                                                            g_UsbServer.pRecvMdlSlot[nextSlot], USB_SERVER_SLOT_SIZE)))
-                        {
-                            fRecvSlotPosted[nextSlot] = TRUE;
-                        }
-                    }
-                    pActiveBuf = g_UsbServer.pRecvBufSlot[slotToConsume];
-                    curRecvSlot = nextSlot;
-                }
-            }
+            curRecvSlot = 1;
         }
         else
         {
-            ULONG cbReadReq = (USB_SERVER_SLOT_SIZE > cbRemain) ? ((USB_SERVER_SLOT_SIZE - cbRemain) & ~0x3FFU) : 1024;
-            if (cbReadReq == 0)
+            // US-P2-1: 双槽齐挂，确保 xHCI IN Ring 恒定 >= 2 个在飞 URB
+            for (ULONG r = 0; r < USBHUB_RECV_SLOT_COUNT; r++)
             {
-                cbReadReq = 1024;
+                ULONG idx = (curRecvSlot + r) & (USBHUB_RECV_SLOT_COUNT - 1);
+                if (!fRecvSlotPosted[idx])
+                {
+                    NTSTATUS postSt = UsbHub_BulkReadAsync(UserVar, idx, g_UsbServer.pRecvBufSlot[idx], g_UsbServer.pRecvMdlSlot[idx],
+                                                           USB_SERVER_SLOT_SIZE);
+                    if (NT_SUCCESS(postSt))
+                    {
+                        fRecvSlotPosted[idx] = TRUE;
+                    }
+                    else if (r == 0)
+                    {
+                        status = postSt;
+                        break;
+                    }
+                }
             }
-            pActiveBuf = g_UsbServer.pFastRecvBuf;
-            status = UsbServer_ReadPipe(UserVar, g_UsbServer.hDevice, currentIn, pActiveBuf + cbRemain, cbReadReq, &cbFastRead);
+
+            if (NT_SUCCESS(status))
+            {
+                consumedRecvSlot = curRecvSlot;
+                status = UsbHub_WaitReadSlot(UserVar, consumedRecvSlot, &cbFastRead);
+                fRecvSlotPosted[consumedRecvSlot] = FALSE;
+                if (NT_SUCCESS(status) && g_UsbServer.fRunning)
+                {
+                    pActiveBuf = g_UsbServer.pRecvBufSlot[consumedRecvSlot];
+                    fNeedRepostConsumed = TRUE;
+                    curRecvSlot = 1 - consumedRecvSlot;
+                }
+            }
         }
         ULONG64 tscRecvWait = MK_PERF_RDTSC() - tscRecv0;
         (VOID)tscRecvWait;
 
-        if (!NT_SUCCESS(status))
+        BOOLEAN fForceReconnect = (consecWriteErrors >= 4);
+        if (!NT_SUCCESS(status) || fForceReconnect)
         {
             if (!g_UsbServer.fRunning)
             {
                 break;
             }
 
-            if (status == STATUS_IO_TIMEOUT || status == STATUS_TIMEOUT || status == STATUS_CANCELLED)
+            if (!fForceReconnect && (status == STATUS_IO_TIMEOUT || status == STATUS_TIMEOUT || status == STATUS_CANCELLED))
             {
                 MkRpc_PerfRecordIo(&g_UsbServer.TransportCtx, MK_PERF_TRANSPORT_USB, 0, 0, 0, 0, FALSE);
                 continue;
@@ -608,36 +405,29 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
 
             consecErrors++;
 
-            if (status != (NTSTATUS)0xC000000EL && status != STATUS_DEVICE_NOT_CONNECTED &&
+            if (!fForceReconnect && status != (NTSTATUS)0xC000000EL && status != STATUS_DEVICE_NOT_CONNECTED &&
                 status != STATUS_DELETE_PENDING && status != (NTSTATUS)0xC00002B6L && consecErrors < 16)
             {
                 DBG("UsbServer_WorkerThread: ReadPipe on 0x%02X transient error status=0x%08X (usbd=0x%08X, consec=%u), aborting & resetting pipe...",
                     currentIn, status, g_UsbHubLastUsbdStatus, consecErrors);
-                if (g_UsbServer.fHubMode)
-                {
-                    UsbHub_CancelReadSlots(UserVar);
-                }
+                UsbHub_CancelReadSlots(UserVar);
                 fRecvSlotPosted[0] = FALSE;
                 fRecvSlotPosted[1] = FALSE;
                 curRecvSlot = 0;
                 cbRemain = 0;
-                UsbServer_FlushPipe(UserVar, g_UsbServer.hDevice, currentIn);
-                UsbServer_ResetPipe(UserVar, g_UsbServer.hDevice, currentIn);
-                if (UserVar)
-                {
-                    LARGE_INTEGER Timeout;
-                    Timeout.QuadPart = -10LL * 1000 * 25; // 25ms 退避
-                    UserVar->Func.KeDelayExecutionThread(KernelMode, FALSE, &Timeout);
-                }
+                // ADR-0154: 先 FlushPipe (ABORT_PIPE) 再 ResetPipe
+                UsbHub_AbortPipe(UserVar, TRUE);
+                UsbHub_ResetPipe(UserVar, TRUE);
+                UsbServer_WaitStopOrDelay(UserVar, 25);
                 continue;
             }
 
-            // USB 桥接硬件被拔出、重置或断开 (或连续 16 次 ResetPipe 无法恢复)
+            // USB 桥接硬件被拔出、重置或连续写/读失败，进入热插拔重连状态机
             {
                 ULONG usbdSt = g_UsbHubLastUsbdStatus;
-                DBG("UsbServer_WorkerThread: USB device disconnected on 0x%02X (status=0x%08X, usbd=0x%08X, consec=%u), releasing stale handles and awaiting reconnect...",
-                    currentIn, status, usbdSt, consecErrors);
-                if (status != (NTSTATUS)0xC000000EL && status != STATUS_DEVICE_NOT_CONNECTED &&
+                DBG("UsbServer_WorkerThread: USB device disconnected on 0x%02X (status=0x%08X, usbd=0x%08X, consec=%u, wErr=%u), awaiting reconnect...",
+                    currentIn, status, usbdSt, consecErrors, consecWriteErrors);
+                if (!fForceReconnect && status != (NTSTATUS)0xC000000EL && status != STATUS_DEVICE_NOT_CONNECTED &&
                     status != STATUS_DELETE_PENDING && status != (NTSTATUS)0xC00002B6L &&
                     usbdSt != 0xC0000011UL && usbdSt != 0xC0000030UL)
                 {
@@ -646,12 +436,20 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                         currentIn, consecErrors, status, usbdSt);
                 }
 
+                // US-P1-7: 重连前完整清空所有脏状态
                 fRecvSlotPosted[0] = FALSE;
                 fRecvSlotPosted[1] = FALSE;
                 curRecvSlot = 0;
+                curSlot = 0;
                 cbRemain = 0;
+                cbPendingRead = 0;
                 consecErrors = 0;
+                consecWriteErrors = 0;
+                consecZeroReads = 0;
+                consecFrameSyncFailures = 0;
                 g_UsbServer.ActiveConnections = 0;
+                g_UsbServer.PipeIn = 0;
+                g_UsbServer.PipeOut = 0;
 
                 if (g_UsbServer.fHubMode)
                 {
@@ -671,9 +469,8 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
 
                 while (g_UsbServer.fRunning)
                 {
-                    LARGE_INTEGER ReconnectDelay;
-                    ReconnectDelay.QuadPart = -10LL * 1000 * 1000; // 1s 热插拔探测间隔
-                    UserVar->Func.KeDelayExecutionThread(KernelMode, FALSE, &ReconnectDelay);
+                    // US-P3-1: 可被 StopEvent 瞬间中断的 1s 重连探测等待
+                    UsbServer_WaitStopOrDelay(UserVar, 1000);
                     if (!g_UsbServer.fRunning)
                     {
                         break;
@@ -699,10 +496,11 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                         curRecvSlot = 0;
                         fRecvSlotPosted[0] = FALSE;
                         fRecvSlotPosted[1] = FALSE;
-                        UsbServer_ResetPipe(UserVar, g_UsbServer.hDevice, currentIn);
-                        UsbServer_ResetPipe(UserVar, g_UsbServer.hDevice, currentOut);
-                        UsbServer_FlushPipe(UserVar, g_UsbServer.hDevice, currentIn);
-                        UsbServer_FlushPipe(UserVar, g_UsbServer.hDevice, currentOut);
+                        // US-P2-5 (ADR-0154): 重连后严格先 FlushPipe 再 ResetPipe
+                        UsbHub_AbortPipe(UserVar, TRUE);
+                        UsbHub_AbortPipe(UserVar, FALSE);
+                        UsbHub_ResetPipe(UserVar, TRUE);
+                        UsbHub_ResetPipe(UserVar, FALSE);
                         cbPendingRead = 0;
                         NTSTATUS drainStatus = UsbHub_BulkRead(UserVar, g_UsbServer.pRecvBufSlot[0], USB_SERVER_SLOT_SIZE, 20, TRUE, &cbPendingRead);
                         if (!NT_SUCCESS(drainStatus) && drainStatus != STATUS_TIMEOUT)
@@ -720,376 +518,491 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
         }
 
         consecErrors = 0;
-        PUCHAR pParseBuf = pActiveBuf;
-        ULONG cbRecvTail = cbFastRead;
+
+        // US-P0-4: 连续 0 字节成功读保护退避，防止 LOW_REALTIME_PRIORITY 线程 100% 死循环
+        if (cbFastRead == 0)
+        {
+            if (fNeedRepostConsumed && g_UsbServer.fRunning && !fRecvSlotPosted[consumedRecvSlot])
+            {
+                if (NT_SUCCESS(UsbHub_BulkReadAsync(UserVar, consumedRecvSlot, g_UsbServer.pRecvBufSlot[consumedRecvSlot],
+                                                    g_UsbServer.pRecvMdlSlot[consumedRecvSlot], USB_SERVER_SLOT_SIZE)))
+                {
+                    fRecvSlotPosted[consumedRecvSlot] = TRUE;
+                }
+            }
+            if (++consecZeroReads >= 8)
+            {
+                UsbServer_WaitStopOrDelay(UserVar, 5);
+            }
+            continue;
+        }
+        consecZeroReads = 0;
+
+        // ★★★ USB-X-01 + US-P2-4: 残片按需局部拼接（仅拷补足首帧 cbNeed 字节，其余原地零拷贝解析）★★★
+        PUCHAR segBufs[2] = {NULL, NULL};
+        ULONG segLens[2] = {0, 0};
+        ULONG segCount = 0;
+        BOOLEAN fNeedDesyncReset = FALSE;
 
         if (cbRemain > 0)
         {
-            if (g_UsbServer.fHubMode && g_UsbServer.pRecvStitchBuf)
+            ULONG activeOff = 0;
+            BOOLEAN fStitchComplete = FALSE;
+
+            // 先补足 12B 帧头
+            if (cbRemain < USB_SERVER_HEADER_SIZE)
             {
-                ULONG cbCopy = cbFastRead;
-                if (cbRemain + cbCopy > USB_SERVER_SLOT_SIZE)
-                {
-                    cbCopy = (USB_SERVER_SLOT_SIZE > cbRemain) ? (USB_SERVER_SLOT_SIZE - cbRemain) : 0;
-                }
-                if (cbCopy > 0)
-                {
-                    UserVar->Func.RtlCopyMemory(g_UsbServer.pRecvStitchBuf + cbRemain, pActiveBuf, cbCopy);
-                }
-                pParseBuf = g_UsbServer.pRecvStitchBuf;
-                cbRecvTail = cbRemain + cbCopy;
+                ULONG cbHdrNeed = USB_SERVER_HEADER_SIZE - cbRemain;
+                ULONG cbTake = (cbFastRead < cbHdrNeed) ? cbFastRead : cbHdrNeed;
+                UserVar->Func.RtlCopyMemory(g_UsbServer.pRecvStitchBuf + cbRemain, pActiveBuf, cbTake);
+                cbRemain += cbTake;
+                activeOff += cbTake;
             }
-            else
+
+            if (cbRemain >= USB_SERVER_HEADER_SIZE)
             {
-                cbRecvTail = cbRemain + cbFastRead;
+                ULONG64 qwStitchNonce = *(PULONG64)(g_UsbServer.pRecvStitchBuf + 0);
+                ULONG cbStitchPayload = *(PULONG)(g_UsbServer.pRecvStitchBuf + 8);
+
+                if (qwStitchNonce == 0 && cbStitchPayload == 0)
+                {
+                    // 12B ZLP-Avoidance 哑元尾标：直接丢弃，剩余原地解析
+                    cbRemain = 0;
+                    fStitchComplete = TRUE;
+                }
+                else if (cbStitchPayload < sizeof(LEECHRPC_MSG_HDR) || cbStitchPayload > USB_SERVER_SLOT_USABLE_SIZE)
+                {
+                    DBG("UsbServer_WorkerThread: Stitched frame length %u invalid/oversized (max %u), dropping residual",
+                        cbStitchPayload, USB_SERVER_SLOT_USABLE_SIZE);
+                    cbRemain = 0;
+                    if (++consecFrameSyncFailures >= 3)
+                    {
+                        fNeedDesyncReset = TRUE;
+                    }
+                    fStitchComplete = TRUE;
+                }
+                else
+                {
+                    ULONG cbFirstFrame = USB_SERVER_HEADER_SIZE + cbStitchPayload;
+                    ULONG cbMinValidate = USB_SERVER_HEADER_SIZE + sizeof(LEECHRPC_MSG_HDR);
+
+                    // 先补足到 36B 执行前置 Magic/cbMsg/tpMsg 校验，阻断失步伪大长度黑洞
+                    if (cbRemain < cbMinValidate && activeOff < cbFastRead)
+                    {
+                        ULONG cbNeed36 = cbMinValidate - cbRemain;
+                        ULONG cbAvail = cbFastRead - activeOff;
+                        ULONG cbTake = (cbAvail < cbNeed36) ? cbAvail : cbNeed36;
+                        UserVar->Func.RtlCopyMemory(g_UsbServer.pRecvStitchBuf + cbRemain, pActiveBuf + activeOff, cbTake);
+                        cbRemain += cbTake;
+                        activeOff += cbTake;
+                    }
+
+                    BOOLEAN fStitchHdrValid = TRUE;
+                    if (cbRemain >= cbMinValidate)
+                    {
+                        PLEECHRPC_MSG_HDR pStitchHdr = (PLEECHRPC_MSG_HDR)(g_UsbServer.pRecvStitchBuf + USB_SERVER_HEADER_SIZE);
+                        if (pStitchHdr->dwMagic != LEECHRPC_MSGMAGIC ||
+                            pStitchHdr->cbMsg != cbStitchPayload ||
+                            pStitchHdr->tpMsg <= LEECHRPC_MSGTYPE_NA ||
+                            pStitchHdr->tpMsg > LEECHRPC_MSGTYPE_MAX)
+                        {
+                            DBG("UsbServer_WorkerThread: Stitched header mismatch (magic=0x%08X, cbMsg=%u, cbPayload=%u, tp=%u), resyncing",
+                                pStitchHdr->dwMagic, pStitchHdr->cbMsg, cbStitchPayload, pStitchHdr->tpMsg);
+                            fStitchHdrValid = FALSE;
+                            cbRemain = 0;
+                            if (++consecFrameSyncFailures >= 3)
+                            {
+                                fNeedDesyncReset = TRUE;
+                            }
+                            fStitchComplete = TRUE;
+                        }
+                    }
+
+                    if (fStitchHdrValid)
+                    {
+                        ULONG cbNeed = (cbFirstFrame > cbRemain) ? (cbFirstFrame - cbRemain) : 0;
+                        ULONG cbAvail = cbFastRead - activeOff;
+                        if (cbAvail < cbNeed)
+                        {
+                            if (cbAvail > 0)
+                            {
+                                UserVar->Func.RtlCopyMemory(g_UsbServer.pRecvStitchBuf + cbRemain, pActiveBuf + activeOff, cbAvail);
+                                cbRemain += cbAvail;
+                            }
+                            // 首帧仍未收齐，挂回当前消费槽等待下一块
+                            if (fNeedRepostConsumed && g_UsbServer.fRunning && !fRecvSlotPosted[consumedRecvSlot])
+                            {
+                                if (NT_SUCCESS(UsbHub_BulkReadAsync(UserVar, consumedRecvSlot, g_UsbServer.pRecvBufSlot[consumedRecvSlot],
+                                                                    g_UsbServer.pRecvMdlSlot[consumedRecvSlot], USB_SERVER_SLOT_SIZE)))
+                                {
+                                    fRecvSlotPosted[consumedRecvSlot] = TRUE;
+                                }
+                            }
+                            continue;
+                        }
+                        if (cbNeed > 0)
+                        {
+                            UserVar->Func.RtlCopyMemory(g_UsbServer.pRecvStitchBuf + cbRemain, pActiveBuf + activeOff, cbNeed);
+                            activeOff += cbNeed;
+                        }
+                        segBufs[segCount] = g_UsbServer.pRecvStitchBuf;
+                        segLens[segCount] = cbFirstFrame;
+                        segCount++;
+                        cbRemain = 0;
+                        fStitchComplete = TRUE;
+                    }
+                }
+            }
+
+            if (fStitchComplete && activeOff < cbFastRead)
+            {
+                segBufs[segCount] = pActiveBuf + activeOff;
+                segLens[segCount] = cbFastRead - activeOff;
+                segCount++;
             }
         }
-        cbRemain = 0;
-
-        if (cbRecvTail < USB_SERVER_HEADER_SIZE)
+        else
         {
-            if (cbRecvTail > 0 && g_UsbServer.fHubMode && g_UsbServer.pRecvStitchBuf && pParseBuf != g_UsbServer.pRecvStitchBuf)
-            {
-                UserVar->Func.RtlCopyMemory(g_UsbServer.pRecvStitchBuf, pParseBuf, cbRecvTail);
-            }
-            cbRemain = cbRecvTail;
-            continue;
+            segBufs[0] = pActiveBuf;
+            segLens[0] = cbFastRead;
+            segCount = 1;
         }
 
-        // ★★★ 全双工异步批处理流水线 —— 连续收割请求帧并原位直写当前活跃槽位 ★★★
-        ULONG cbOffset = 0;
+        // ★★★ 全双工异步批处理流水线 —— 连续收割请求帧并原位直写当前活跃发送槽 ★★★
         ULONG cbSendTotal = 0;
         ULONG cbBatchWireSend = 0;
         ULONG64 tscSendWait = 0;
         BOOLEAN fBatchFallback = FALSE;
-        if (g_UsbServer.fHubMode && g_UsbServer.pSendMdlSlot[curSlot])
+
         {
             ULONG64 tWait0 = MK_PERF_RDTSC();
-            UsbHub_WaitWriteSlot(UserVar, curSlot, NULL);
+            NTSTATUS waitSt = UsbHub_WaitWriteSlot(UserVar, curSlot, NULL);
             tscSendWait += (MK_PERF_RDTSC() - tWait0);
+            if (!NT_SUCCESS(waitSt))
+            {
+                UsbServer_RecoverOutPipe(UserVar, &consecWriteErrors);
+            }
         }
-        PUCHAR pCurSendBuf = g_UsbServer.pSendBufSlot[curSlot] ? g_UsbServer.pSendBufSlot[curSlot] : g_UsbServer.pFastSendBuf;
+        PUCHAR pCurSendBuf = g_UsbServer.pSendBufSlot[curSlot];
         PMDL pCurSendMdl = g_UsbServer.pSendMdlSlot[curSlot];
 
-        while ((cbRecvTail - cbOffset) >= USB_SERVER_HEADER_SIZE)
+        for (ULONG segIdx = 0; segIdx < segCount && !fNeedDesyncReset; segIdx++)
         {
-            ULONG64 qwReqNonce = *(PULONG64)(pParseBuf + cbOffset + 0);
-            ULONG cbPayload = *(PULONG)(pParseBuf + cbOffset + 8);
+            PUCHAR pParseBuf = segBufs[segIdx];
+            ULONG cbRecvTail = segLens[segIdx];
+            ULONG cbOffset = 0;
 
-            // ★ 过滤 12 字节全零哑元短包尾标 (ZLP-Avoidance Trailer)
-            if (qwReqNonce == 0 && cbPayload == 0)
+            while ((cbRecvTail - cbOffset) >= USB_SERVER_HEADER_SIZE)
             {
-                cbOffset += USB_SERVER_HEADER_SIZE;
-                continue;
-            }
+                ULONG64 qwReqNonce = *(PULONG64)(pParseBuf + cbOffset + 0);
+                ULONG cbPayload = *(PULONG)(pParseBuf + cbOffset + 8);
 
-            if (cbPayload < sizeof(LEECHRPC_MSG_HDR) || cbPayload > USB_SERVER_MAX_MSG_SIZE)
-            {
-                ULONG resyncPos = 0;
-                if (UsbServer_FindResyncFrame(pParseBuf, cbRecvTail, cbOffset + 1, &resyncPos))
+                // ★ 过滤 12 字节全零哑元短包尾标 (ZLP-Avoidance Trailer)
+                if (qwReqNonce == 0 && cbPayload == 0)
                 {
-                    DBG("UsbServer_WorkerThread: resynchronized invalid payload at offset=%u -> %u", cbOffset, resyncPos);
-                    consecFrameSyncFailures = 0;
-                    cbOffset = resyncPos;
+                    cbOffset += USB_SERVER_HEADER_SIZE;
                     continue;
                 }
 
-                DBG("UsbServer_WorkerThread: Invalid payload length %u without resync anchor", cbPayload);
-                if (++consecFrameSyncFailures == 2)
+                // 校验单帧载荷下限与单槽上限（合法超槽帧明确拒收复位，防黑洞卡死）
+                if (cbPayload < sizeof(LEECHRPC_MSG_HDR) || cbPayload > USB_SERVER_SLOT_USABLE_SIZE)
                 {
-                    ExceptionReporter_ReportFormat("UsbServer_Payload", STATUS_INFO_LENGTH_MISMATCH,
-                        "Invalid payload length %u on pipe 0x%02X after consecutive desync", cbPayload, currentIn);
-                }
-                cbOffset = cbRecvTail;
-                break;
-            }
-
-            ULONG cbCurFrame = USB_SERVER_HEADER_SIZE + cbPayload;
-            if ((cbRecvTail - cbOffset) < cbCurFrame)
-            {
-                break;
-            }
-
-            PUCHAR pbPayload = pParseBuf + cbOffset + USB_SERVER_HEADER_SIZE;
-            PLEECHRPC_MSG_HDR pHdr = (PLEECHRPC_MSG_HDR)pbPayload;
-            if (pHdr->dwMagic != LEECHRPC_MSGMAGIC)
-            {
-                ULONG resyncPos = 0;
-                if (UsbServer_FindResyncFrame(pParseBuf, cbRecvTail, cbOffset + 1, &resyncPos))
-                {
-                    DBG("UsbServer_WorkerThread: resynchronized magic mismatch at offset=%u -> %u", cbOffset, resyncPos);
-                    consecFrameSyncFailures = 0;
-                    cbOffset = resyncPos;
-                    continue;
-                }
-
-                DBG("UsbServer_WorkerThread: Magic mismatch 0x%08X without resync anchor", pHdr->dwMagic);
-                if (++consecFrameSyncFailures == 2)
-                {
-                    ExceptionReporter_ReportFormat("UsbServer_Magic", STATUS_INVALID_IMAGE_FORMAT,
-                        "Magic mismatch: 0x%08X (exp 0x%08X), pipe=0x%02X after consecutive desync",
-                        pHdr->dwMagic, LEECHRPC_MSGMAGIC, currentIn);
-                }
-                cbOffset = cbRecvTail;
-                break;
-            }
-
-            consecFrameSyncFailures = 0;
-            ULONG cbEstNeeded = 256;
-            if (cbPayload >= sizeof(LEECHRPC_MSG_BIN))
-            {
-                PLEECHRPC_MSG_BIN pBinPeek = (PLEECHRPC_MSG_BIN)pbPayload;
-                if (pBinPeek->dwMagic == LEECHRPC_MSGMAGIC && pBinPeek->tpMsg == LEECHRPC_MSGTYPE_READSCATTER_REQ)
-                {
-                    ULONG cMEMs = (ULONG)pBinPeek->qwData[0];
-                    ULONG cbMax = (ULONG)pBinPeek->qwData[1];
-                    if (cMEMs <= 0x2000 && cbMax <= (cMEMs << 12))
+                    ULONG resyncPos = 0;
+                    if (UsbServer_FindResyncFrame(pParseBuf, cbRecvTail, cbOffset + 1, &resyncPos))
                     {
-                        cbEstNeeded = sizeof(LEECHRPC_MSG_BIN) + cMEMs * sizeof(MEM_SCATTER) + cbMax + 32;
+                        DBG("UsbServer_WorkerThread: resynchronized invalid/oversized payload %u at offset=%u -> %u",
+                            cbPayload, cbOffset, resyncPos);
+                        consecFrameSyncFailures = 0;
+                        cbOffset = resyncPos;
+                        continue;
+                    }
+
+                    DBG("UsbServer_WorkerThread: Invalid/oversized payload length %u (max %u) without resync anchor",
+                        cbPayload, USB_SERVER_SLOT_USABLE_SIZE);
+                    if (++consecFrameSyncFailures == 2)
+                    {
+                        ExceptionReporter_ReportFormat("UsbServer_Payload", STATUS_INFO_LENGTH_MISMATCH,
+                            "Invalid/oversized payload length %u on pipe 0x%02X after consecutive desync", cbPayload, currentIn);
+                    }
+                    if (consecFrameSyncFailures >= 3)
+                    {
+                        fNeedDesyncReset = TRUE;
+                    }
+                    cbOffset = cbRecvTail;
+                    break;
+                }
+
+                // USB-X-01 + US-P0-3: 剩余 >= 36B 时在分片等待前即刻前置校验 Magic / cbMsg / tpMsg，阻断伪大长度绕过重同步
+                ULONG cbAvailNow = cbRecvTail - cbOffset;
+                if (cbAvailNow >= USB_SERVER_HEADER_SIZE + sizeof(LEECHRPC_MSG_HDR))
+                {
+                    PLEECHRPC_MSG_HDR pPeekHdr = (PLEECHRPC_MSG_HDR)(pParseBuf + cbOffset + USB_SERVER_HEADER_SIZE);
+                    if (pPeekHdr->dwMagic != LEECHRPC_MSGMAGIC ||
+                        pPeekHdr->cbMsg != cbPayload ||
+                        pPeekHdr->tpMsg <= LEECHRPC_MSGTYPE_NA ||
+                        pPeekHdr->tpMsg > LEECHRPC_MSGTYPE_MAX)
+                    {
+                        ULONG resyncPos = 0;
+                        if (UsbServer_FindResyncFrame(pParseBuf, cbRecvTail, cbOffset + 1, &resyncPos))
+                        {
+                            DBG("UsbServer_WorkerThread: resynchronized header mismatch at offset=%u -> %u", cbOffset, resyncPos);
+                            consecFrameSyncFailures = 0;
+                            cbOffset = resyncPos;
+                            continue;
+                        }
+
+                        DBG("UsbServer_WorkerThread: Header mismatch (magic=0x%08X, cbMsg=%u, cbPayload=%u, tp=%u) without resync anchor",
+                            pPeekHdr->dwMagic, pPeekHdr->cbMsg, cbPayload, pPeekHdr->tpMsg);
+                        if (++consecFrameSyncFailures == 2)
+                        {
+                            ExceptionReporter_ReportFormat("UsbServer_Magic", STATUS_INVALID_IMAGE_FORMAT,
+                                "Header mismatch: magic=0x%08X cbMsg=%u cbPayload=%u tp=%u pipe=0x%02X",
+                                pPeekHdr->dwMagic, pPeekHdr->cbMsg, cbPayload, pPeekHdr->tpMsg, currentIn);
+                        }
+                        if (consecFrameSyncFailures >= 3)
+                        {
+                            fNeedDesyncReset = TRUE;
+                        }
+                        cbOffset = cbRecvTail;
+                        break;
                     }
                 }
-            }
 
-            BOOLEAN fOverflowFlush = (cbSendTotal + USB_SERVER_HEADER_SIZE + cbEstNeeded > USB_SERVER_SLOT_SIZE);
-            BOOLEAN fPipelineFlush = (g_UsbServer.fHubMode && pCurSendMdl != NULL && cbSendTotal >= USB_SERVER_PIPELINE_FLUSH_BYTES);
-            if (cbSendTotal > 0 && (fOverflowFlush || fPipelineFlush))
-            {
-                if ((cbSendTotal & 0x1FF) == 0 && (cbSendTotal + USB_SERVER_HEADER_SIZE <= USB_SERVER_SLOT_SIZE))
+                ULONG cbCurFrame = USB_SERVER_HEADER_SIZE + cbPayload;
+                if (cbAvailNow < cbCurFrame)
                 {
-                    *(PULONG64)(pCurSendBuf + cbSendTotal + 0) = 0;
-                    *(PULONG)(pCurSendBuf + cbSendTotal + 8) = 0;
-                    cbSendTotal += USB_SERVER_HEADER_SIZE;
+                    break;
                 }
 
-                ULONG64 tSend0 = MK_PERF_RDTSC();
-                if (g_UsbServer.fHubMode && pCurSendMdl)
+                PUCHAR pbPayload = pParseBuf + cbOffset + USB_SERVER_HEADER_SIZE;
+                PLEECHRPC_MSG_HDR pHdr = (PLEECHRPC_MSG_HDR)pbPayload;
+
+                consecFrameSyncFailures = 0;
+                ULONG cbEstNeeded = 256;
+                if (cbPayload >= sizeof(LEECHRPC_MSG_BIN))
                 {
-                    status = UsbHub_BulkWriteAsync(UserVar, curSlot, pCurSendBuf, pCurSendMdl, cbSendTotal);
-                    if (!NT_SUCCESS(status))
+                    PLEECHRPC_MSG_BIN pBinPeek = (PLEECHRPC_MSG_BIN)pbPayload;
+                    if (pBinPeek->tpMsg == LEECHRPC_MSGTYPE_READSCATTER_REQ)
                     {
-                        fBatchFallback = TRUE;
-                        ULONG cbWritten = 0;
-                        UsbServer_WritePipe(UserVar, g_UsbServer.hDevice, currentOut, pCurSendBuf, cbSendTotal, &cbWritten);
+                        ULONG cMEMs = (ULONG)pBinPeek->qwData[0];
+                        ULONG cbMax = (ULONG)pBinPeek->qwData[1];
+                        if (cMEMs <= 0x2000 && cbMax <= (cMEMs << 12))
+                        {
+                            cbEstNeeded = sizeof(LEECHRPC_MSG_BIN) + cMEMs * sizeof(MEM_SCATTER) + cbMax + 32;
+                        }
                     }
-                    cbBatchWireSend += cbSendTotal;
-                    curSlot = 1 - curSlot;
-                    UsbHub_WaitWriteSlot(UserVar, curSlot, NULL);
-                    pCurSendBuf = g_UsbServer.pSendBufSlot[curSlot];
-                    pCurSendMdl = g_UsbServer.pSendMdlSlot[curSlot];
-                    cbSendTotal = 0;
                 }
-                else
+
+                // USB-X-02 + US-P2-1: 按 USB_SERVER_SLOT_USABLE_SIZE 判定溢出；后续为大帧 (>=64KB) 且已满 256KB 时自适应早发
+                BOOLEAN fOverflowFlush = (cbSendTotal + USB_SERVER_HEADER_SIZE + cbEstNeeded > USB_SERVER_SLOT_USABLE_SIZE);
+                BOOLEAN fPipelineFlush = (cbSendTotal >= USB_SERVER_PIPELINE_FLUSH_BYTES && cbEstNeeded >= (64 * 1024));
+                if (cbSendTotal > 0 && (fOverflowFlush || fPipelineFlush))
                 {
-                    fBatchFallback = TRUE;
-                    ULONG cbWritten = 0;
-                    status = UsbServer_WritePipe(UserVar, g_UsbServer.hDevice, currentOut, pCurSendBuf, cbSendTotal, &cbWritten);
-                    cbBatchWireSend += cbSendTotal;
-                    cbSendTotal = 0;
+                    UsbServer_FlushSendSlot(UserVar, &curSlot, &pCurSendBuf, &pCurSendMdl, &cbSendTotal,
+                                            &cbBatchWireSend, &tscSendWait, &fBatchFallback, &consecWriteErrors);
                 }
-                tscSendWait += (MK_PERF_RDTSC() - tSend0);
-            }
 
-            PUCHAR pbDirectOut = NULL;
-            ULONG cbDirectOutMax = 0;
-            if (cbSendTotal + USB_SERVER_HEADER_SIZE < USB_SERVER_SLOT_SIZE)
-            {
-                pbDirectOut = pCurSendBuf + cbSendTotal + USB_SERVER_HEADER_SIZE;
-                cbDirectOutMax = USB_SERVER_SLOT_SIZE - (cbSendTotal + USB_SERVER_HEADER_SIZE);
-            }
-
-            PUCHAR pbRsp = NULL;
-            ULONG cbRsp = 0;
-            status = MkRpc_DispatchCommandEx(&g_UsbServer.TransportCtx, pbPayload, pHdr->cbMsg, &pbRsp, &cbRsp,
-                                             (cbDirectOutMax >= 256) ? pbDirectOut : NULL, (cbDirectOutMax >= 256) ? cbDirectOutMax : 0);
-
-            if (NT_SUCCESS(status) && pbRsp && cbRsp > 0)
-            {
-                ULONG cbTotalFrame = USB_SERVER_HEADER_SIZE + cbRsp;
-
-                if (pbRsp == pbDirectOut)
+                PUCHAR pbDirectOut = NULL;
+                ULONG cbDirectOutMax = 0;
+                if (cbSendTotal + USB_SERVER_HEADER_SIZE < USB_SERVER_SLOT_USABLE_SIZE)
                 {
-                    *(PULONG64)(pCurSendBuf + cbSendTotal + 0) = qwReqNonce;
-                    *(PULONG)(pCurSendBuf + cbSendTotal + 8) = cbRsp;
-                    cbSendTotal += cbTotalFrame;
-                    g_UsbServer.TotalRequestsHandled++;
+                    pbDirectOut = pCurSendBuf + cbSendTotal + USB_SERVER_HEADER_SIZE;
+                    cbDirectOutMax = USB_SERVER_SLOT_USABLE_SIZE - (cbSendTotal + USB_SERVER_HEADER_SIZE);
                 }
-                else
+
+                PUCHAR pbRsp = NULL;
+                ULONG cbRsp = 0;
+                // US-P0-3: 传入已强校验的外层 cbPayload，杜绝绕过 RpcDispatcher 长度检查
+                status = MkRpc_DispatchCommandEx(&g_UsbServer.TransportCtx, pbPayload, cbPayload, &pbRsp, &cbRsp,
+                                                 (cbDirectOutMax >= 256) ? pbDirectOut : NULL, (cbDirectOutMax >= 256) ? cbDirectOutMax : 0);
+
+                if (NT_SUCCESS(status) && pbRsp && cbRsp > 0)
                 {
-                    fBatchFallback = TRUE;
-                    if (pCurSendBuf && (cbSendTotal + cbTotalFrame <= USB_SERVER_SLOT_SIZE))
+                    ULONG cbTotalFrame = USB_SERVER_HEADER_SIZE + cbRsp;
+
+                    if (pbRsp == pbDirectOut)
                     {
                         *(PULONG64)(pCurSendBuf + cbSendTotal + 0) = qwReqNonce;
-                        *(PULONG)(pCurSendBuf + 8 + cbSendTotal) = cbRsp;
-                        UserVar->Func.RtlCopyMemory(pCurSendBuf + cbSendTotal + USB_SERVER_HEADER_SIZE, pbRsp, cbRsp);
+                        *(PULONG)(pCurSendBuf + cbSendTotal + 8) = cbRsp;
                         cbSendTotal += cbTotalFrame;
                         g_UsbServer.TotalRequestsHandled++;
                     }
                     else
                     {
-                        if (cbSendTotal > 0)
+                        fBatchFallback = TRUE;
+                        if (pCurSendBuf && (cbSendTotal + cbTotalFrame <= USB_SERVER_SLOT_USABLE_SIZE))
                         {
-                            if ((cbSendTotal & 0x1FF) == 0 && (cbSendTotal + USB_SERVER_HEADER_SIZE <= USB_SERVER_SLOT_SIZE))
+                            *(PULONG64)(pCurSendBuf + cbSendTotal + 0) = qwReqNonce;
+                            *(PULONG)(pCurSendBuf + cbSendTotal + 8) = cbRsp;
+                            UserVar->Func.RtlCopyMemory(pCurSendBuf + cbSendTotal + USB_SERVER_HEADER_SIZE, pbRsp, cbRsp);
+                            cbSendTotal += cbTotalFrame;
+                            g_UsbServer.TotalRequestsHandled++;
+                        }
+                        else
+                        {
+                            if (cbSendTotal > 0)
                             {
-                                *(PULONG64)(pCurSendBuf + cbSendTotal + 0) = 0;
-                                *(PULONG)(pCurSendBuf + cbSendTotal + 8) = 0;
-                                cbSendTotal += USB_SERVER_HEADER_SIZE;
+                                UsbServer_FlushSendSlot(UserVar, &curSlot, &pCurSendBuf, &pCurSendMdl, &cbSendTotal,
+                                                        &cbBatchWireSend, &tscSendWait, &fBatchFallback, &consecWriteErrors);
                             }
 
-                            ULONG64 tSend0 = MK_PERF_RDTSC();
-                            if (g_UsbServer.fHubMode && pCurSendMdl)
+                            ULONG64 tWaitAll0 = MK_PERF_RDTSC();
+                            NTSTATUS drainSt = UsbServer_DrainWriteSlots(UserVar);
+                            if (!NT_SUCCESS(drainSt))
                             {
-                                status = UsbHub_BulkWriteAsync(UserVar, curSlot, pCurSendBuf, pCurSendMdl, cbSendTotal);
-                                if (!NT_SUCCESS(status))
+                                UsbServer_RecoverOutPipe(UserVar, &consecWriteErrors);
+                            }
+
+                            // USB-X-02 + US-P2-3: 超槽大响应预留 12B ZLP-Avoidance 尾标且免冗余清零
+                            BOOLEAN fNeedTrailer = ((cbTotalFrame & 0x1FF) == 0);
+                            ULONG cbSendWithTrailer = cbTotalFrame + (fNeedTrailer ? USB_SERVER_HEADER_SIZE : 0);
+                            PMDL pTempPagesMdl = NULL;
+                            PUCHAR pSendBuf = UsbServer_AllocHeadlessBuffer(UserVar, cbSendWithTrailer, FALSE, &pTempPagesMdl);
+                            if (pSendBuf)
+                            {
+                                *(PULONG64)(pSendBuf + 0) = qwReqNonce;
+                                *(PULONG)(pSendBuf + 8) = cbRsp;
+                                UserVar->Func.RtlCopyMemory(pSendBuf + USB_SERVER_HEADER_SIZE, pbRsp, cbRsp);
+                                if (fNeedTrailer)
                                 {
-                                    ULONG cbWritten = 0;
-                                    UsbServer_WritePipe(UserVar, g_UsbServer.hDevice, currentOut, pCurSendBuf, cbSendTotal, &cbWritten);
+                                    *(PULONG64)(pSendBuf + cbTotalFrame + 0) = 0;
+                                    *(PULONG)(pSendBuf + cbTotalFrame + 8) = 0;
                                 }
-                                cbBatchWireSend += cbSendTotal;
-                                curSlot = 1 - curSlot;
-                                UsbHub_WaitWriteSlot(UserVar, curSlot, NULL);
-                                pCurSendBuf = g_UsbServer.pSendBufSlot[curSlot];
-                                pCurSendMdl = g_UsbServer.pSendMdlSlot[curSlot];
-                                cbSendTotal = 0;
-                            }
-                            else
-                            {
                                 ULONG cbWritten = 0;
-                                UsbServer_WritePipe(UserVar, g_UsbServer.hDevice, currentOut, pCurSendBuf, cbSendTotal, &cbWritten);
-                                cbBatchWireSend += cbSendTotal;
-                                cbSendTotal = 0;
-                            }
-                            tscSendWait += (MK_PERF_RDTSC() - tSend0);
-                        }
-
-                        ULONG64 tWaitAll0 = MK_PERF_RDTSC();
-                        if (g_UsbServer.fHubMode)
-                        {
-                            UsbHub_WaitWriteSlot(UserVar, 0, NULL);
-                            UsbHub_WaitWriteSlot(UserVar, 1, NULL);
-                        }
-
-                        PMDL pTempPagesMdl = NULL;
-                        PUCHAR pSendBuf = UsbServer_AllocHeadlessBuffer(UserVar, cbTotalFrame, &pTempPagesMdl);
-                        if (pSendBuf)
-                        {
-                            *(PULONG64)(pSendBuf + 0) = qwReqNonce;
-                            *(PULONG)(pSendBuf + 8) = cbRsp;
-                            UserVar->Func.RtlCopyMemory(pSendBuf + USB_SERVER_HEADER_SIZE, pbRsp, cbRsp);
-                            ULONG cbWritten = 0;
-                            status = UsbServer_WritePipe(UserVar, g_UsbServer.hDevice, currentOut, pSendBuf, cbTotalFrame, &cbWritten);
-                            if (NT_SUCCESS(status))
-                            {
-                                g_UsbServer.TotalRequestsHandled++;
-                                cbBatchWireSend += cbTotalFrame;
+                                status = UsbHub_BulkWrite(UserVar, pSendBuf, cbSendWithTrailer, &cbWritten);
+                                if (NT_SUCCESS(status))
+                                {
+                                    g_UsbServer.TotalRequestsHandled++;
+                                    cbBatchWireSend += cbSendWithTrailer;
+                                    consecWriteErrors = 0;
+                                }
+                                else
+                                {
+                                    UsbServer_RecoverOutPipe(UserVar, &consecWriteErrors);
+                                }
+                                UsbServer_FreeHeadlessBuffer(UserVar, pSendBuf, pTempPagesMdl);
                             }
                             else
                             {
-                                UsbServer_FlushPipe(UserVar, g_UsbServer.hDevice, currentOut);
+                                // 超槽缓冲分配失败时构造标准错误回包，避免客户端 10s 超时
+                                LEECHRPC_MSG_HDR hdrOom = {0};
+                                hdrOom.dwMagic = LEECHRPC_MSGMAGIC;
+                                hdrOom.cbMsg = sizeof(LEECHRPC_MSG_HDR);
+                                hdrOom.tpMsg = (LEECHRPC_MSGTYPE)((pHdr->tpMsg & 1) ? (pHdr->tpMsg + 1) : pHdr->tpMsg);
+                                hdrOom.fMsgResult = FALSE;
+                                hdrOom.dwRpcClientID = pHdr->dwRpcClientID;
+                                *(PULONG64)(pCurSendBuf + 0) = qwReqNonce;
+                                *(PULONG)(pCurSendBuf + 8) = sizeof(hdrOom);
+                                UserVar->Func.RtlCopyMemory(pCurSendBuf + USB_SERVER_HEADER_SIZE, &hdrOom, sizeof(hdrOom));
+                                cbSendTotal = USB_SERVER_HEADER_SIZE + sizeof(hdrOom);
                             }
-                            UsbServer_FreeHeadlessBuffer(UserVar, pSendBuf, pTempPagesMdl);
+                            tscSendWait += (MK_PERF_RDTSC() - tWaitAll0);
                         }
-                        tscSendWait += (MK_PERF_RDTSC() - tWaitAll0);
-                    }
 
-                    UserVar->Func.ExFreePoolWithTag(pbRsp, LC_POOL_TAG);
-                }
-                pbRsp = NULL;
-            }
-            else
-            {
-                if (pbRsp && pbRsp != pbDirectOut)
-                {
-                    UserVar->Func.ExFreePoolWithTag(pbRsp, LC_POOL_TAG);
+                        UserVar->Func.ExFreePoolWithTag(pbRsp, LC_POOL_TAG);
+                    }
                     pbRsp = NULL;
                 }
-
-                ExceptionReporter_ReportFormat("UsbServer_Dispatch", status,
-                    "MkRpc_DispatchCommandEx failed (tpMsg=0x%08X, status=0x%08X)", pHdr->tpMsg, status);
-
-                LEECHRPC_MSG_HDR hdrErr = {0};
-                hdrErr.dwMagic = LEECHRPC_MSGMAGIC;
-                hdrErr.cbMsg = sizeof(LEECHRPC_MSG_HDR);
-                hdrErr.fMsgResult = FALSE;
-
-                ULONG cbErrTotal = USB_SERVER_HEADER_SIZE + sizeof(hdrErr);
-                if (pCurSendBuf && (cbSendTotal + cbErrTotal <= USB_SERVER_SLOT_SIZE))
+                else
                 {
-                    *(PULONG64)(pCurSendBuf + cbSendTotal + 0) = qwReqNonce;
-                    *(PULONG)(pCurSendBuf + cbSendTotal + 8) = sizeof(hdrErr);
-                    UserVar->Func.RtlCopyMemory(pCurSendBuf + cbSendTotal + USB_SERVER_HEADER_SIZE, &hdrErr, sizeof(hdrErr));
-                    cbSendTotal += cbErrTotal;
+                    if (pbRsp && pbRsp != pbDirectOut)
+                    {
+                        UserVar->Func.ExFreePoolWithTag(pbRsp, LC_POOL_TAG);
+                        pbRsp = NULL;
+                    }
+
+                    ExceptionReporter_ReportFormat("UsbServer_Dispatch", status,
+                        "MkRpc_DispatchCommandEx failed (tpMsg=0x%08X, status=0x%08X)", pHdr->tpMsg, status);
+
+                    // US-P1-7: 补齐 tpMsg / dwRpcClientID，满槽时先 Flush 再写入，绝不丢弃错误回包
+                    LEECHRPC_MSG_HDR hdrErr = {0};
+                    hdrErr.dwMagic = LEECHRPC_MSGMAGIC;
+                    hdrErr.cbMsg = sizeof(LEECHRPC_MSG_HDR);
+                    hdrErr.tpMsg = (LEECHRPC_MSGTYPE)((pHdr->tpMsg & 1) ? (pHdr->tpMsg + 1) : pHdr->tpMsg);
+                    hdrErr.fMsgResult = FALSE;
+                    hdrErr.dwRpcClientID = pHdr->dwRpcClientID;
+
+                    ULONG cbErrTotal = USB_SERVER_HEADER_SIZE + sizeof(hdrErr);
+                    if (cbSendTotal + cbErrTotal > USB_SERVER_SLOT_USABLE_SIZE)
+                    {
+                        UsbServer_FlushSendSlot(UserVar, &curSlot, &pCurSendBuf, &pCurSendMdl, &cbSendTotal,
+                                                &cbBatchWireSend, &tscSendWait, &fBatchFallback, &consecWriteErrors);
+                    }
+                    if (pCurSendBuf && (cbSendTotal + cbErrTotal <= USB_SERVER_SLOT_USABLE_SIZE))
+                    {
+                        *(PULONG64)(pCurSendBuf + cbSendTotal + 0) = qwReqNonce;
+                        *(PULONG)(pCurSendBuf + cbSendTotal + 8) = sizeof(hdrErr);
+                        UserVar->Func.RtlCopyMemory(pCurSendBuf + cbSendTotal + USB_SERVER_HEADER_SIZE, &hdrErr, sizeof(hdrErr));
+                        cbSendTotal += cbErrTotal;
+                    }
                 }
+
+                cbOffset += cbCurFrame;
             }
 
-            cbOffset += cbCurFrame;
+            // 仅最后一段允许保留未收齐尾残片到 pRecvStitchBuf
+            if (!fNeedDesyncReset && segIdx == (segCount - 1) && cbOffset < cbRecvTail)
+            {
+                ULONG cbTailLeft = cbRecvTail - cbOffset;
+                if (cbTailLeft < USB_SERVER_SLOT_SIZE && UserVar->Func.memmove)
+                {
+                    UserVar->Func.memmove(g_UsbServer.pRecvStitchBuf, pParseBuf + cbOffset, cbTailLeft);
+                    cbRemain = cbTailLeft;
+                }
+                else
+                {
+                    cbRemain = 0;
+                }
+            }
         }
 
         if (cbSendTotal > 0)
         {
-            if ((cbSendTotal & 0x1FF) == 0 && (cbSendTotal + USB_SERVER_HEADER_SIZE <= USB_SERVER_SLOT_SIZE))
-            {
-                *(PULONG64)(pCurSendBuf + cbSendTotal + 0) = 0;
-                *(PULONG)(pCurSendBuf + cbSendTotal + 8) = 0;
-                cbSendTotal += USB_SERVER_HEADER_SIZE;
-            }
-
-            ULONG64 tSend0 = MK_PERF_RDTSC();
-            if (g_UsbServer.fHubMode && pCurSendMdl)
-            {
-                status = UsbHub_BulkWriteAsync(UserVar, curSlot, pCurSendBuf, pCurSendMdl, cbSendTotal);
-                if (!NT_SUCCESS(status))
-                {
-                    fBatchFallback = TRUE;
-                    ULONG cbWritten = 0;
-                    status = UsbServer_WritePipe(UserVar, g_UsbServer.hDevice, currentOut, pCurSendBuf, cbSendTotal, &cbWritten);
-                    if (!NT_SUCCESS(status))
-                    {
-                        UsbServer_FlushPipe(UserVar, g_UsbServer.hDevice, currentOut);
-                    }
-                }
-                cbBatchWireSend += cbSendTotal;
-                curSlot = 1 - curSlot;
-            }
-            else
-            {
-                fBatchFallback = TRUE;
-                ULONG cbWritten = 0;
-                status = UsbServer_WritePipe(UserVar, g_UsbServer.hDevice, currentOut, pCurSendBuf, cbSendTotal, &cbWritten);
-                if (!NT_SUCCESS(status))
-                {
-                    UsbServer_FlushPipe(UserVar, g_UsbServer.hDevice, currentOut);
-                }
-                cbBatchWireSend += cbSendTotal;
-            }
-            tscSendWait += (MK_PERF_RDTSC() - tSend0);
+            UsbServer_FlushSendSlot(UserVar, &curSlot, &pCurSendBuf, &pCurSendMdl, &cbSendTotal,
+                                    &cbBatchWireSend, &tscSendWait, &fBatchFallback, &consecWriteErrors);
         }
 
         MkRpc_PerfRecordIo(&g_UsbServer.TransportCtx, MK_PERF_TRANSPORT_USB, cbFastRead, cbBatchWireSend, tscRecvWait, tscSendWait,
                            fBatchFallback);
 
-        if (cbOffset < cbRecvTail)
+        // US-P1-7: 持续失步 >= 3 次触发 IN 管道自愈复位
+        if (fNeedDesyncReset)
         {
-            cbRemain = cbRecvTail - cbOffset;
-            PUCHAR pRemainDst = (g_UsbServer.fHubMode && g_UsbServer.pRecvStitchBuf) ? g_UsbServer.pRecvStitchBuf : g_UsbServer.pFastRecvBuf;
-            UserVar->Func.RtlMoveMemory(pRemainDst, pParseBuf + cbOffset, cbRemain);
-        }
-        else
-        {
+            DBG("UsbServer_WorkerThread: Consecutive frame desync (%u), performing IN pipe self-healing reset...",
+                consecFrameSyncFailures);
+            UsbHub_CancelReadSlots(UserVar);
+            fRecvSlotPosted[0] = FALSE;
+            fRecvSlotPosted[1] = FALSE;
+            curRecvSlot = 0;
             cbRemain = 0;
+            consecFrameSyncFailures = 0;
+            UsbHub_AbortPipe(UserVar, TRUE);
+            UsbHub_ResetPipe(UserVar, TRUE);
+            continue;
+        }
+
+        // US-P2-1: 本轮解析与残片转移完毕，立即将已消费槽重新挂回 xHCI Ring，维持双槽在飞
+        if (fNeedRepostConsumed && g_UsbServer.fRunning && !fRecvSlotPosted[consumedRecvSlot])
+        {
+            if (NT_SUCCESS(UsbHub_BulkReadAsync(UserVar, consumedRecvSlot, g_UsbServer.pRecvBufSlot[consumedRecvSlot],
+                                                g_UsbServer.pRecvMdlSlot[consumedRecvSlot], USB_SERVER_SLOT_SIZE)))
+            {
+                fRecvSlotPosted[consumedRecvSlot] = TRUE;
+            }
         }
     }
 
     if (g_UsbServer.fHubMode)
     {
         UsbHub_CancelReadSlots(UserVar);
-        UsbHub_WaitWriteSlot(UserVar, 0, NULL);
-        UsbHub_WaitWriteSlot(UserVar, 1, NULL);
+        UsbServer_DrainWriteSlots(UserVar);
     }
 
+worker_exit:
     g_UsbServer.ActiveConnections = 0;
     DBG("UsbServer_WorkerThread: Exited");
 
-    if (UserVar)
+    if (UserVar && UserVar->Func.KeSetEvent)
     {
         UserVar->Func.KeSetEvent(&g_UsbServer.WorkerExitEvent, IO_NO_INCREMENT, FALSE);
     }
@@ -1377,23 +1290,60 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
     g_UsbServer.PipeOut = pipeOut;
     g_UsbServer.fHubMode = TRUE;
 
-    // ★★★ 无头 MDL 物理页分配（零 PoolBigPageTable 登记，单槽 MDL 头部 2224B 落入 Small Pool）★★★
-    g_UsbServer.pRecvBufSlot[0] =
-        UsbServer_AllocHeadlessBuffer(UserVar, USB_SERVER_SLOT_SIZE, &g_UsbServer.pRecvPagesMdlSlot[0]);
-    g_UsbServer.pRecvBufSlot[1] =
-        UsbServer_AllocHeadlessBuffer(UserVar, USB_SERVER_SLOT_SIZE, &g_UsbServer.pRecvPagesMdlSlot[1]);
+    // ★★★ 无头 MDL 物理页分配（零 PoolBigPageTable 登记，单槽 MDL 头部 2224B < 4KB 落入 Small Pool，符合 ADR-0095）★★★
+    BOOLEAN fBufAllocOk = TRUE;
+    for (ULONG i = 0; i < USBHUB_RECV_SLOT_COUNT; i++)
+    {
+        g_UsbServer.pRecvBufSlot[i] =
+            UsbServer_AllocHeadlessBuffer(UserVar, USB_SERVER_SLOT_SIZE, TRUE, &g_UsbServer.pRecvPagesMdlSlot[i]);
+        if (!g_UsbServer.pRecvBufSlot[i])
+            fBufAllocOk = FALSE;
+    }
     g_UsbServer.pRecvStitchBuf =
-        UsbServer_AllocHeadlessBuffer(UserVar, USB_SERVER_SLOT_SIZE, &g_UsbServer.pRecvStitchPagesMdl);
+        UsbServer_AllocHeadlessBuffer(UserVar, USB_SERVER_SLOT_SIZE, TRUE, &g_UsbServer.pRecvStitchPagesMdl);
+    if (!g_UsbServer.pRecvStitchBuf)
+        fBufAllocOk = FALSE;
     g_UsbServer.pFastRecvBuf = g_UsbServer.pRecvBufSlot[0];
 
-    g_UsbServer.pSendBufSlot[0] =
-        UsbServer_AllocHeadlessBuffer(UserVar, USB_SERVER_SLOT_SIZE, &g_UsbServer.pSendPagesMdlSlot[0]);
-    g_UsbServer.pSendBufSlot[1] =
-        UsbServer_AllocHeadlessBuffer(UserVar, USB_SERVER_SLOT_SIZE, &g_UsbServer.pSendPagesMdlSlot[1]);
+    for (ULONG i = 0; i < USBHUB_SEND_SLOT_COUNT; i++)
+    {
+        g_UsbServer.pSendBufSlot[i] =
+            UsbServer_AllocHeadlessBuffer(UserVar, USB_SERVER_SLOT_SIZE, TRUE, &g_UsbServer.pSendPagesMdlSlot[i]);
+        if (!g_UsbServer.pSendBufSlot[i])
+            fBufAllocOk = FALSE;
+    }
     g_UsbServer.pFastSendBuf = g_UsbServer.pSendBufSlot[0];
 
-    if (!g_UsbServer.pRecvBufSlot[0] || !g_UsbServer.pRecvBufSlot[1] || !g_UsbServer.pRecvStitchBuf ||
-        !g_UsbServer.pSendBufSlot[0] || !g_UsbServer.pSendBufSlot[1])
+    // US-P1-1: 强检所有常驻传输 MDL 分配成功（移除残损非 MDL 回退分支）
+    if (fBufAllocOk && UserVar->Func.IoAllocateMdl && UserVar->Func.MmBuildMdlForNonPagedPool)
+    {
+        for (ULONG i = 0; i < USBHUB_RECV_SLOT_COUNT; i++)
+        {
+            g_UsbServer.pRecvMdlSlot[i] = UserVar->Func.IoAllocateMdl(g_UsbServer.pRecvBufSlot[i], USB_SERVER_SLOT_SIZE, FALSE, FALSE, NULL);
+            if (!g_UsbServer.pRecvMdlSlot[i])
+            {
+                fBufAllocOk = FALSE;
+                break;
+            }
+            UserVar->Func.MmBuildMdlForNonPagedPool(g_UsbServer.pRecvMdlSlot[i]);
+        }
+        for (ULONG i = 0; fBufAllocOk && i < USBHUB_SEND_SLOT_COUNT; i++)
+        {
+            g_UsbServer.pSendMdlSlot[i] = UserVar->Func.IoAllocateMdl(g_UsbServer.pSendBufSlot[i], USB_SERVER_SLOT_SIZE, FALSE, FALSE, NULL);
+            if (!g_UsbServer.pSendMdlSlot[i])
+            {
+                fBufAllocOk = FALSE;
+                break;
+            }
+            UserVar->Func.MmBuildMdlForNonPagedPool(g_UsbServer.pSendMdlSlot[i]);
+        }
+    }
+    else
+    {
+        fBufAllocOk = FALSE;
+    }
+
+    if (!fBufAllocOk)
     {
         g_UsbServer.fHubMode = FALSE;
         UsbHub_Cleanup(UserVar);
@@ -1408,28 +1358,14 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
             UserVar->Func.ZwClose(g_UsbServer.hDevice);
             g_UsbServer.hDevice = NULL;
         }
-        Transport_SetLastErrorDesc("[USB:Memory] Insufficient headless MDL pages for FastBuf");
+        Transport_SetLastErrorDesc("[USB:Memory] Insufficient headless MDL pages or transfer MDLs for FastBuf");
         ExceptionReporter_ReportFormat("UsbServer_Init_Memory", STATUS_INSUFFICIENT_RESOURCES,
-            "Insufficient headless MDL pages for USB FastBuf");
+            "Insufficient headless MDL pages or transfer MDLs for USB FastBuf");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    // ★★★ 预构建常驻传输 MDL：与底层物理页所有权 MDL 解耦，双接收槽与双发送槽均从基址偏移 0 投递 DMA ★★★
-    if (UserVar->Func.IoAllocateMdl && UserVar->Func.MmBuildMdlForNonPagedPool)
-    {
-        for (int i = 0; i < 2; i++)
-        {
-            g_UsbServer.pRecvMdlSlot[i] = UserVar->Func.IoAllocateMdl(g_UsbServer.pRecvBufSlot[i], USB_SERVER_SLOT_SIZE, FALSE, FALSE, NULL);
-            if (g_UsbServer.pRecvMdlSlot[i])
-                UserVar->Func.MmBuildMdlForNonPagedPool(g_UsbServer.pRecvMdlSlot[i]);
-
-            g_UsbServer.pSendMdlSlot[i] = UserVar->Func.IoAllocateMdl(g_UsbServer.pSendBufSlot[i], USB_SERVER_SLOT_SIZE, FALSE, FALSE, NULL);
-            if (g_UsbServer.pSendMdlSlot[i])
-                UserVar->Func.MmBuildMdlForNonPagedPool(g_UsbServer.pSendMdlSlot[i]);
-        }
-    }
-
-    if (!UserVar->Func.ExQueueWorkItem)
+    if (!UserVar->Func.PsCreateSystemThread || !UserVar->Func.ObReferenceObjectByHandle ||
+        !UserVar->Func.pPsThreadType || !(*UserVar->Func.pPsThreadType))
     {
         g_UsbServer.fHubMode = FALSE;
         UsbHub_Cleanup(UserVar);
@@ -1444,55 +1380,79 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
             UserVar->Func.ZwClose(g_UsbServer.hDevice);
             g_UsbServer.hDevice = NULL;
         }
-        ExceptionReporter_ReportFormat("UsbServer_Init_WorkItem", STATUS_PROCEDURE_NOT_FOUND,
-            "ExQueueWorkItem missing in UserVar");
+        ExceptionReporter_ReportFormat("UsbServer_Init_ThreadApi", STATUS_PROCEDURE_NOT_FOUND,
+            "PsCreateSystemThread or PsThreadType missing in UserVar");
         return STATUS_PROCEDURE_NOT_FOUND;
     }
 
     UserVar->Func.KeInitializeEvent(&g_UsbServer.WorkerExitEvent, NotificationEvent, FALSE);
+    UserVar->Func.KeInitializeEvent(&g_UsbServer.StopEvent, NotificationEvent, FALSE);
     g_UsbServer.fRunning = TRUE;
-    g_UsbServer.WorkerItem.List.Flink = NULL;
-    g_UsbServer.WorkerItem.WorkerRoutine = UsbServer_WorkerThread;
-    g_UsbServer.WorkerItem.Parameter = (PVOID)UserVar;
-    UserVar->Func.ExQueueWorkItem(&g_UsbServer.WorkerItem, DelayedWorkQueue);
-    DBG("UsbServer_Init: USB Server started successfully (PipeIn=0x%02X, PipeOut=0x%02X)", g_UsbServer.PipeIn, g_UsbServer.PipeOut);
 
+    HANDLE hThread = NULL;
+    NTSTATUS threadSt = UserVar->Func.PsCreateSystemThread(
+        &hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, UsbServer_WorkerThread, (PVOID)UserVar);
+    if (!NT_SUCCESS(threadSt) || !hThread)
+    {
+        g_UsbServer.fRunning = FALSE;
+        g_UsbServer.fHubMode = FALSE;
+        UsbHub_Cleanup(UserVar);
+        UsbServer_FreeFastBuffers(UserVar);
+        if (g_UsbServer.pFileObj)
+        {
+            UserVar->Func.ObfDereferenceObject(g_UsbServer.pFileObj);
+            g_UsbServer.pFileObj = NULL;
+        }
+        if (g_UsbServer.hDevice)
+        {
+            UserVar->Func.ZwClose(g_UsbServer.hDevice);
+            g_UsbServer.hDevice = NULL;
+        }
+        ExceptionReporter_ReportFormat("UsbServer_Init_Thread", threadSt,
+            "PsCreateSystemThread failed: 0x%08X", threadSt);
+        return NT_SUCCESS(threadSt) ? STATUS_UNSUCCESSFUL : threadSt;
+    }
+
+    NTSTATUS refSt = UserVar->Func.ObReferenceObjectByHandle(
+        hThread, THREAD_ALL_ACCESS, *UserVar->Func.pPsThreadType, KernelMode, &g_UsbServer.pWorkerThread, NULL);
+    UserVar->Func.ZwClose(hThread);
+    if (!NT_SUCCESS(refSt))
+    {
+        g_UsbServer.pWorkerThread = NULL;
+    }
+
+    DBG("UsbServer_Init: USB Server started successfully (PipeIn=0x%02X, PipeOut=0x%02X)", g_UsbServer.PipeIn, g_UsbServer.PipeOut);
     return STATUS_SUCCESS;
 }
 
 VOID UsbServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
 {
-    if (!UserVar || !g_UsbServer.fRunning)
+    if (!UserVar || (!g_UsbServer.fRunning && !g_UsbServer.pWorkerThread))
     {
         return;
     }
 
     DBG("UsbServer_Stop: Stopping USB Server...");
+    // US-P0-1 + US-P0-2 + US-P3-1: 严禁无锁跨线程调 AbortPipe，改置 fRunning=FALSE + StopEvent + SpinLock 取消活跃 IRP
     g_UsbServer.fRunning = FALSE;
-
-    if (g_UsbServer.PipeIn)
+    if (UserVar->Func.KeSetEvent)
     {
-        UsbServer_AbortPipe(UserVar, g_UsbServer.hDevice, g_UsbServer.PipeIn);
+        UserVar->Func.KeSetEvent(&g_UsbServer.StopEvent, IO_NO_INCREMENT, FALSE);
     }
-    if (g_UsbServer.PipeOut)
-    {
-        UsbServer_AbortPipe(UserVar, g_UsbServer.hDevice, g_UsbServer.PipeOut);
-    }
+    UsbHub_CancelActiveIrps(UserVar);
 
-    if (g_UsbServer.WorkerItem.WorkerRoutine)
+    // 严格等待 Worker 线程彻底退出代码段后再释放资源（严禁超时强拆触发卸载蓝屏）
+    PVOID pWorkerThread = InterlockedExchangePointer(&g_UsbServer.pWorkerThread, NULL);
+    if (pWorkerThread)
     {
-        LARGE_INTEGER Timeout;
-        Timeout.QuadPart = -10 * 1000 * 5000;
-        NTSTATUS waitStatus = UserVar->Func.KeWaitForSingleObject(&g_UsbServer.WorkerExitEvent, Executive, KernelMode, FALSE, &Timeout);
-        if (waitStatus == STATUS_TIMEOUT)
-        {
-            DBG("UsbServer_Stop: WARNING: WorkerItem did not exit within 5s!");
-        }
-        else
-        {
-            DBG("UsbServer_Stop: WorkerItem exited cleanly");
-        }
-        g_UsbServer.WorkerItem.WorkerRoutine = NULL;
+        UserVar->Func.KeWaitForSingleObject(pWorkerThread, Executive, KernelMode, FALSE, NULL);
+        UserVar->Func.ObfDereferenceObject(pWorkerThread);
+        DBG("UsbServer_Stop: Worker thread exited cleanly");
+    }
+    else
+    {
+        UserVar->Func.KeWaitForSingleObject(&g_UsbServer.WorkerExitEvent, Executive, KernelMode, FALSE, NULL);
+        DBG("UsbServer_Stop: Worker exit event signaled");
     }
 
     if (g_UsbServer.fHubMode)
@@ -1515,6 +1475,8 @@ VOID UsbServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
 
     UsbServer_FreeFastBuffers(UserVar);
 
+    g_UsbServer.PipeIn = 0;
+    g_UsbServer.PipeOut = 0;
     g_UsbServer.Cached_hLC = NULL;
     g_UsbServer.Cached_dwRpcClientID = 0;
     DBG("UsbServer_Stop: USB Server stopped completely");

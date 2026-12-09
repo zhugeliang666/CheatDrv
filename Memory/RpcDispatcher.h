@@ -56,6 +56,7 @@ typedef struct _MK_TRANSPORT_CONTEXT
     ULONG Cached_dwRpcClientID;
     ULONG Cached_SlotIndex;
     MK_TRANSPORT_PERF Perf;
+    PMEM_SCATTER CachedScatterPtrs[256]; // 常驻 256 页散列指针复用池，消除满载读动态池分配且不增栈深
 } MK_TRANSPORT_CONTEXT, *PMK_TRANSPORT_CONTEXT;
 
 #ifdef __cplusplus

@@ -3,6 +3,7 @@
 #include "DbgLog.h"
 #include "TransportManager.h"
 #include "RpcDispatcher.h"
+#include "LeechCoreEngine.h"
 #include "DrvSecurity.h"
 #include "miniport_direct.h"
 #include "ExceptionReporter.h"
@@ -239,6 +240,13 @@ static volatile LONG g_ChannelFailStatus = 0;
 static volatile LONG g_fInitCompleted = 0;
 static volatile LONG g_fStopInProgress = 0;
 
+// 卸载/停机排空屏障事件（ADR-0157）：确保并发 EthServer_Stop 与异步 FatalTeardown 100% 排空
+static volatile LONG g_fEthGlobalEventsState = 0; // 0=未初始化, 1=初始化中, 2=已初始化
+static KEVENT g_StopDoneEvent;
+static KEVENT g_FatalTeardownDoneEvent;
+static volatile LONG g_fFatalTeardownActive = 0;
+static WORK_QUEUE_ITEM g_FatalTeardownItem;
+
 // 绑定阶段诊断计数器（用于在 EthServer_Init 失败时精确上报绑定/接管各环节状态）
 static volatile LONG g_DiagBindCalls = 0;
 static volatile LONG g_DiagBind8023 = 0;
@@ -246,6 +254,83 @@ static volatile LONG g_DiagLastSkipMedia = -1;
 static volatile LONG g_DiagLastOpenStatus = 0;
 static volatile LONG g_DiagLastDmStatus = 0;
 static volatile LONG g_DiagLastFilterStatus = 0;
+
+static VOID EthServer_StopInternal(_In_opt_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ BOOLEAN fFromFatalTeardown);
+
+static BOOLEAN EnsureEthGlobalEventsInit(_In_opt_ MACHENIKE_KERNEL_INTERFACE *UserVar)
+{
+    if (InterlockedCompareExchange(&g_fEthGlobalEventsState, 0, 0) == 2)
+    {
+        return TRUE;
+    }
+    PMACHENIKE_KERNEL_INTERFACE pUv = UserVar ? UserVar : ETH_USER_VAR;
+    if (!pUv || !pUv->Func.KeInitializeEvent)
+    {
+        return FALSE;
+    }
+    if (InterlockedCompareExchange(&g_fEthGlobalEventsState, 1, 0) == 0)
+    {
+        (pUv->Func.KeInitializeEvent)(&g_StopDoneEvent, NotificationEvent, TRUE);
+        (pUv->Func.KeInitializeEvent)(&g_FatalTeardownDoneEvent, NotificationEvent, TRUE);
+        InterlockedExchange(&g_fEthGlobalEventsState, 2);
+        return TRUE;
+    }
+    while (InterlockedCompareExchange(&g_fEthGlobalEventsState, 0, 0) == 1)
+    {
+        _mm_pause();
+    }
+    return (InterlockedCompareExchange(&g_fEthGlobalEventsState, 0, 0) == 2);
+}
+
+static __forceinline BOOLEAN EthAcquireBindingRef(_In_opt_ PMK_ETH_ADAPTER_BINDING pBinding)
+{
+    if (!pBinding || !pBinding->fActive)
+    {
+        return FALSE;
+    }
+    for (;;)
+    {
+        LONG cur = *(volatile LONG *)&pBinding->RefCount;
+        if (cur <= 0 || !pBinding->fActive)
+        {
+            return FALSE;
+        }
+        if (InterlockedCompareExchange(&pBinding->RefCount, cur + 1, cur) == cur)
+        {
+            return TRUE;
+        }
+        _mm_pause();
+    }
+}
+
+static __forceinline VOID EthReleaseBindingRef(_In_opt_ PMK_ETH_ADAPTER_BINDING pBinding)
+{
+    if (!pBinding)
+    {
+        return;
+    }
+    if (InterlockedDecrement(&pBinding->RefCount) == 0)
+    {
+        KeSetEvent(&pBinding->ReleaseEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static __forceinline VOID EthReleaseTxSlot(_In_ PMK_ETH_TX_SLOT pSlot)
+{
+    ULONG idx = pSlot->SlotIdx;
+    if (idx < MK_ETH_TX_POOL_COUNT)
+    {
+        InterlockedOr64(&g_EthServer.TxFreeBitmap[idx >> 6], (LONG64)(1ULL << (idx & 63)));
+    }
+}
+
+static __forceinline VOID EthTxInFlightDec(VOID)
+{
+    if (InterlockedDecrement(&g_EthServer.cTxInFlight) == 0)
+    {
+        KeSetEvent(&g_EthServer.TxDrainEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
 
 // NDIS 6.x 协议回调前置声明
 static NDIS_STATUS EthProtocolSetOptions(
@@ -366,6 +451,7 @@ static NDIS_STATUS EthSetPacketFilter(_In_ PMK_ETH_ADAPTER_BINDING pBinding, _In
     OidReq.Header.Type = NDIS_OBJECT_TYPE_OID_REQUEST;
     OidReq.Header.Revision = NDIS_OID_REQUEST_REVISION_1;
     OidReq.Header.Size = NDIS_SIZEOF_OID_REQUEST_REVISION_1;
+    OidReq.RequestId = (PVOID)&OidReq;
     OidReq.RequestType = NdisRequestSetInformation;
     OidReq.DATA.SET_INFORMATION.Oid = OID_GEN_CURRENT_PACKET_FILTER;
     OidReq.DATA.SET_INFORMATION.InformationBuffer = &FilterVal;
@@ -379,7 +465,7 @@ static NDIS_STATUS EthSetPacketFilter(_In_ PMK_ETH_ADAPTER_BINDING pBinding, _In
         Timeout.QuadPart = -20000000LL; // 2 秒超时保护，防止异常虚拟网卡挂死绑定线程
         if (KeWaitForSingleObject(&pBinding->OidCompleteEvent, Executive, KernelMode, FALSE, &Timeout) == STATUS_TIMEOUT)
         {
-            NdisCancelOidRequest(pBinding->BindingHandle, &OidReq);
+            NdisCancelOidRequest(pBinding->BindingHandle, OidReq.RequestId);
             KeWaitForSingleObject(&pBinding->OidCompleteEvent, Executive, KernelMode, FALSE, NULL);
         }
         Status = pBinding->OidStatus;
@@ -908,6 +994,9 @@ static NDIS_STATUS EthProtocolBindAdapterEx(
         return NDIS_STATUS_RESOURCES;
     }
     RtlZeroMemory(pBinding, sizeof(MK_ETH_ADAPTER_BINDING));
+    InitializeListHead(&pBinding->Link);
+    pBinding->RefCount = 1;
+    KeInitializeEvent(&pBinding->ReleaseEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&pBinding->OpenCompleteEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&pBinding->CloseCompleteEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&pBinding->OidCompleteEvent, NotificationEvent, FALSE);
@@ -1058,15 +1147,41 @@ static NDIS_STATUS EthProtocolUnbindAdapterEx(
     MkDm_DetachBinding(pBinding);
 
     pBinding->fActive = FALSE;
+
+    KLOCK_QUEUE_HANDLE lockHandle;
+    KeAcquireInStackQueuedSpinLock(&g_EthServer.AdapterLock, &lockHandle);
     if (g_EthServer.pTargetAdapter == pBinding)
     {
         g_EthServer.pTargetAdapter = NULL;
     }
-
-    KLOCK_QUEUE_HANDLE lockHandle;
-    KeAcquireInStackQueuedSpinLock(&g_EthServer.AdapterLock, &lockHandle);
-    RemoveEntryList(&pBinding->Link);
+    if (pBinding->Link.Flink != NULL && pBinding->Link.Blink != NULL && !IsListEmpty(&pBinding->Link))
+    {
+        RemoveEntryList(&pBinding->Link);
+        InitializeListHead(&pBinding->Link);
+    }
     KeReleaseInStackQueuedSpinLock(&lockHandle);
+
+    ULONG cDetachedSlotRefs = 0;
+    KLOCK_QUEUE_HANDLE recvLockHandle;
+    KeAcquireInStackQueuedSpinLock(&g_EthServer.RecvLock, &recvLockHandle);
+    for (ULONG s = 0; s < MK_ETH_RX_SLOTS; ++s)
+    {
+        if (g_EthServer.RxSlots[s].State == MK_ETH_RX_SLOT_IDLE &&
+            g_EthServer.RxSlots[s].pAdapter == pBinding)
+        {
+            g_EthServer.RxSlots[s].pAdapter = NULL;
+            cDetachedSlotRefs++;
+        }
+    }
+    KeReleaseInStackQueuedSpinLock(&recvLockHandle);
+    for (ULONG r = 0; r < cDetachedSlotRefs; ++r)
+    {
+        EthReleaseBindingRef(pBinding);
+    }
+
+    // 释放基准引用并等待所有活跃引用（Worker/RX 槽位）归零后再关闭与释放
+    EthReleaseBindingRef(pBinding);
+    KeWaitForSingleObject(&pBinding->ReleaseEvent, Executive, KernelMode, FALSE, NULL);
 
     KeClearEvent(&pBinding->CloseCompleteEvent);
     Status = NdisCloseAdapterEx(pBinding->BindingHandle);
@@ -1155,45 +1270,125 @@ static VOID EthServer_ConsumeFrame(
     PMK_ETH_PACKET_HDR pPkt = (PMK_ETH_PACKET_HDR)((PUCHAR)pFrame + sizeof(MK_ETH_FRAME_HDR));
     ULONG cbPayloadRoom = cbFrame - sizeof(MK_ETH_FRAME_HDR) - sizeof(MK_ETH_PACKET_HDR);
 
-    if (pPkt->dwMagic != MK_ETH_SLICE_MAGIC || pPkt->Reserved == MK_ETH_FLAG_RESPONSE ||
-        pPkt->cbSliceData > cbPayloadRoom)
+    if (pPkt->dwMagic != MK_ETH_SLICE_MAGIC ||
+        pPkt->Reserved != MK_ETH_FLAG_REQUEST ||
+        pPkt->cbSliceData == 0 ||
+        pPkt->cbSliceData > cbPayloadRoom ||
+        pPkt->TotalSlices == 0 ||
+        pPkt->TotalSlices > MK_ETH_MAX_SLICES ||
+        pPkt->SliceIndex >= pPkt->TotalSlices ||
+        pPkt->cbOriginalTotal < sizeof(LEECHRPC_MSG_HDR) ||
+        pPkt->cbOriginalTotal > MK_ETH_SERVER_MAX_PACKET_SIZE)
     {
         return;
     }
 
+    if (pPkt->TotalSlices == 1 && pPkt->cbSliceData != pPkt->cbOriginalTotal)
+    {
+        return;
+    }
+    if (pPkt->TotalSlices > 1 && (pPkt->SliceIndex + 1) < pPkt->TotalSlices &&
+        pPkt->cbSliceData > MK_ETH_MAX_SLICE_PAYLOAD)
+    {
+        return;
+    }
+
+    static const UCHAR s_ZeroMac[6] = {0};
+    UCHAR effectiveClientMac[6];
+    if (!RtlEqualMemory(pEth->SrcMac, s_ZeroMac, 6))
+    {
+        RtlCopyMemory(effectiveClientMac, pEth->SrcMac, 6);
+    }
+    else if (!RtlEqualMemory(pPkt->ClientMac, s_ZeroMac, 6))
+    {
+        RtlCopyMemory(effectiveClientMac, pPkt->ClientMac, 6);
+    }
+    else
+    {
+        RtlFillMemory(effectiveClientMac, 6, 0xFF);
+    }
+
+    BOOLEAN fNeedWake = FALSE;
+    BOOLEAN fOverflowReport = FALSE;
+    ULONG overflowDstOffset = 0;
+    PMK_ETH_ADAPTER_BINDING pOldAdapterToRelease = NULL;
+
     KLOCK_QUEUE_HANDLE lockHandle;
     KeAcquireInStackQueuedSpinLock(&g_EthServer.RecvLock, &lockHandle);
 
-    if (pPkt->TotalSlices == 0 || pPkt->TotalSlices > MK_ETH_MAX_SLICES ||
-        pPkt->SliceIndex >= pPkt->TotalSlices ||
-        pPkt->cbOriginalTotal == 0 || pPkt->cbOriginalTotal > MK_ETH_SERVER_MAX_PACKET_SIZE)
+    ULONG64 now100ns = KeQueryInterruptTime();
+
+    // 1. 短窗口完成帧与排队帧防重放校验（基于 (ClientMac, dwSequence) 联合键）
+    BOOLEAN fDuplicateCompleted = FALSE;
+    for (ULONG s = 0; s < MK_ETH_RX_SLOTS; ++s)
+    {
+        PMK_ETH_RX_SLOT pCand = &g_EthServer.RxSlots[s];
+        if (pCand->State != MK_ETH_RX_SLOT_IDLE &&
+            pCand->dwSequence == pPkt->dwSequence &&
+            RtlEqualMemory(pCand->ClientMac, effectiveClientMac, 6))
+        {
+            fDuplicateCompleted = TRUE;
+            break;
+        }
+    }
+    if (!fDuplicateCompleted)
+    {
+        for (ULONG r = 0; r < MK_ETH_REPLAY_CACHE_SIZE; ++r)
+        {
+            PMK_ETH_REPLAY_ENTRY pRep = &g_EthServer.ReplayCache[r];
+            if (pRep->Valid &&
+                pRep->dwSequence == pPkt->dwSequence &&
+                RtlEqualMemory(pRep->ClientMac, effectiveClientMac, 6) &&
+                now100ns >= pRep->CompletedTime100ns &&
+                (now100ns - pRep->CompletedTime100ns) < MK_ETH_REPLAY_WINDOW_100NS)
+            {
+                fDuplicateCompleted = TRUE;
+                break;
+            }
+        }
+    }
+    if (fDuplicateCompleted)
     {
         KeReleaseInStackQueuedSpinLock(&lockHandle);
         return;
     }
 
-    // 8 槽分级并发接收队列：
-    // 1. 优先匹配同 dwSequence 正在重组中的 IDLE 槽；
-    // 2. 其次分配干净空槽（小请求优先落小槽，保留 1.1MB 大槽给大包）；
-    // 3. 仅在所有适配槽均在重组中且存在超时僵尸槽（>50ms）时淘汰最老槽，严禁踩踏活跃并发请求。
+    // 2. 8 槽分级并发接收队列：
+    //    (a) 优先匹配同 (ClientMac, dwSequence) 正在重组中的 IDLE 槽；
+    //    (b) 其次分配干净空槽（小请求优先落小槽，保留大槽给大包）；
+    //    (c) 仅在存在超时僵尸槽（>=50ms，单调时钟）时淘汰最老槽，小包优先淘汰小槽。
     PMK_ETH_RX_SLOT pRx = NULL;
-    ULONG64 nowTsc = __rdtsc();
+    BOOLEAN fMatchedExisting = FALSE;
     for (ULONG s = 0; s < MK_ETH_RX_SLOTS; ++s)
     {
         PMK_ETH_RX_SLOT pCand = &g_EthServer.RxSlots[s];
         if (pCand->State == MK_ETH_RX_SLOT_IDLE &&
             pCand->cSlicesExpected > 0 &&
             pCand->dwSequence == pPkt->dwSequence &&
-            pCand->cbBufCap >= pPkt->cbOriginalTotal)
+            RtlEqualMemory(pCand->ClientMac, effectiveClientMac, 6))
         {
-            pRx = pCand;
+            if (pCand->cSlicesExpected == pPkt->TotalSlices &&
+                pCand->cbExpectedTotal == pPkt->cbOriginalTotal &&
+                pCand->cbBufCap >= pPkt->cbOriginalTotal)
+            {
+                pRx = pCand;
+                fMatchedExisting = TRUE;
+            }
+            else
+            {
+                // 同键但元数据冲突：畸形帧，直接丢弃且不破坏正在重组的槽位
+                KeReleaseInStackQueuedSpinLock(&lockHandle);
+                return;
+            }
             break;
         }
     }
+
+    BOOLEAN fSmallReq = (pPkt->cbOriginalTotal <= MK_ETH_RX_SMALL_SLOT_SIZE) ? TRUE : FALSE;
+
     if (!pRx)
     {
-        // 小请求优先使用小槽 [MK_ETH_RX_LARGE_SLOTS .. MK_ETH_RX_SLOTS-1]，大请求使用大槽 [0 .. MK_ETH_RX_LARGE_SLOTS-1]
-        if (pPkt->cbOriginalTotal <= MK_ETH_RX_SMALL_SLOT_SIZE)
+        if (fSmallReq)
         {
             for (ULONG s = MK_ETH_RX_LARGE_SLOTS; s < MK_ETH_RX_SLOTS; ++s)
             {
@@ -1218,19 +1413,44 @@ static VOID EthServer_ConsumeFrame(
             }
         }
     }
+
     if (!pRx)
     {
         ULONG64 oldestAge = 0;
-        for (ULONG s = 0; s < MK_ETH_RX_SLOTS; ++s)
+        if (fSmallReq)
         {
-            PMK_ETH_RX_SLOT pCand = &g_EthServer.RxSlots[s];
-            if (pCand->State == MK_ETH_RX_SLOT_IDLE && pCand->cbBufCap >= pPkt->cbOriginalTotal)
+            for (ULONG s = MK_ETH_RX_LARGE_SLOTS; s < MK_ETH_RX_SLOTS; ++s)
             {
-                ULONG64 age = nowTsc - pCand->LastTouchTsc;
-                if (age >= 150000000ULL && age >= oldestAge)
+                PMK_ETH_RX_SLOT pCand = &g_EthServer.RxSlots[s];
+                if (pCand->State == MK_ETH_RX_SLOT_IDLE &&
+                    pCand->cbBufCap >= pPkt->cbOriginalTotal &&
+                    now100ns > pCand->LastTouchTime100ns)
                 {
-                    oldestAge = age;
-                    pRx = pCand;
+                    ULONG64 age = now100ns - pCand->LastTouchTime100ns;
+                    if (age >= MK_ETH_RX_STALE_TIMEOUT_100NS && age >= oldestAge)
+                    {
+                        oldestAge = age;
+                        pRx = pCand;
+                    }
+                }
+            }
+        }
+        if (!pRx)
+        {
+            ULONG maxIdx = fSmallReq ? MK_ETH_RX_LARGE_SLOTS : MK_ETH_RX_SLOTS;
+            for (ULONG s = 0; s < maxIdx; ++s)
+            {
+                PMK_ETH_RX_SLOT pCand = &g_EthServer.RxSlots[s];
+                if (pCand->State == MK_ETH_RX_SLOT_IDLE &&
+                    pCand->cbBufCap >= pPkt->cbOriginalTotal &&
+                    now100ns > pCand->LastTouchTime100ns)
+                {
+                    ULONG64 age = now100ns - pCand->LastTouchTime100ns;
+                    if (age >= MK_ETH_RX_STALE_TIMEOUT_100NS && age >= oldestAge)
+                    {
+                        oldestAge = age;
+                        pRx = pCand;
+                    }
                 }
             }
         }
@@ -1238,87 +1458,132 @@ static VOID EthServer_ConsumeFrame(
 
     if (pRx && pRx->pBuf)
     {
-        pRx->LastTouchTsc = nowTsc;
-        static const UCHAR s_ZeroMac[6] = {0};
-        if (!RtlEqualMemory(pEth->SrcMac, s_ZeroMac, 6))
+        // 3. 先完整校验不可变步长、64 位防回绕边界与 SliceBitmap，全部通过后再写状态与拷贝
+        ULONG expectedStride = 0;
+        if (fMatchedExisting)
         {
-            RtlCopyMemory(g_EthServer.TargetClientMac, pEth->SrcMac, 6);
-            RtlCopyMemory(pRx->ClientMac, pEth->SrcMac, 6);
-        }
-        else if (!RtlEqualMemory(pPkt->ClientMac, s_ZeroMac, 6))
-        {
-            RtlCopyMemory(g_EthServer.TargetClientMac, pPkt->ClientMac, 6);
-            RtlCopyMemory(pRx->ClientMac, pPkt->ClientMac, 6);
+            expectedStride = pRx->cbSliceStride ? pRx->cbSliceStride : MK_ETH_MAX_SLICE_PAYLOAD;
+            if (pPkt->TotalSlices > 1 && (pPkt->SliceIndex + 1) < pPkt->TotalSlices &&
+                pPkt->cbSliceData != expectedStride)
+            {
+                KeReleaseInStackQueuedSpinLock(&lockHandle);
+                return;
+            }
         }
         else
         {
-            RtlFillMemory(g_EthServer.TargetClientMac, 6, 0xFF);
-            RtlFillMemory(pRx->ClientMac, 6, 0xFF);
+            expectedStride = (pPkt->TotalSlices > 1 && (pPkt->SliceIndex + 1) < pPkt->TotalSlices)
+                                 ? pPkt->cbSliceData
+                                 : MK_ETH_MAX_SLICE_PAYLOAD;
         }
-        g_EthServer.fTargetMacLearned = TRUE;
-        g_EthServer.pTargetAdapter = pBinding;
-        pRx->pAdapter = pBinding;
 
-        if (pPkt->dwSequence != pRx->dwSequence ||
-            pRx->cSlicesExpected == 0 ||
-            pPkt->TotalSlices != pRx->cSlicesExpected ||
-            pPkt->cbOriginalTotal != pRx->cbExpectedTotal)
+        ULONG64 dstOffset64 = (ULONG64)pPkt->SliceIndex * (ULONG64)expectedStride;
+        ULONG64 endOffset64 = dstOffset64 + (ULONG64)pPkt->cbSliceData;
+        if (endOffset64 > (ULONG64)pPkt->cbOriginalTotal || endOffset64 > (ULONG64)pRx->cbBufCap)
+        {
+            if (endOffset64 > (ULONG64)MK_ETH_SERVER_MAX_PACKET_SIZE)
+            {
+                fOverflowReport = TRUE;
+                overflowDstOffset = (dstOffset64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL : (ULONG)dstOffset64;
+            }
+            KeReleaseInStackQueuedSpinLock(&lockHandle);
+            if (fOverflowReport)
+            {
+                ExceptionReporter::ReportFormat("EthServer_ConsumeFrame", STATUS_BUFFER_OVERFLOW,
+                                                "Slice reassembly overflow: seq=%u slice=%u/%u dstOffset=%u sliceLen=%u max=%u",
+                                                pPkt->dwSequence, (ULONG)pPkt->SliceIndex, (ULONG)pPkt->TotalSlices,
+                                                overflowDstOffset, pPkt->cbSliceData, (ULONG)MK_ETH_SERVER_MAX_PACKET_SIZE);
+            }
+            return;
+        }
+
+        USHORT sliceIdx = pPkt->SliceIndex;
+        ULONG64 bitMask = 1ULL << (sliceIdx & 63);
+        if (fMatchedExisting && pPkt->TotalSlices > 1 && (pRx->SliceBitmap[sliceIdx >> 6] & bitMask) != 0)
+        {
+            // 重复分片：直接丢弃，严禁覆写已接收有效数据
+            KeReleaseInStackQueuedSpinLock(&lockHandle);
+            return;
+        }
+
+        if (pRx->pAdapter != pBinding)
+        {
+            if (!EthAcquireBindingRef(pBinding))
+            {
+                KeReleaseInStackQueuedSpinLock(&lockHandle);
+                return;
+            }
+            pOldAdapterToRelease = pRx->pAdapter;
+            pRx->pAdapter = pBinding;
+        }
+
+        if (!fMatchedExisting)
         {
             pRx->dwSequence = pPkt->dwSequence;
             pRx->cbExpectedTotal = pPkt->cbOriginalTotal;
             pRx->cbCurrent = 0;
             pRx->cSlicesReceived = 0;
             pRx->cSlicesExpected = pPkt->TotalSlices;
-            pRx->cbSliceStride = (pPkt->TotalSlices > 1 && (pPkt->SliceIndex + 1) < pPkt->TotalSlices && pPkt->cbSliceData > 0)
-                                     ? pPkt->cbSliceData
-                                     : MK_ETH_MAX_SLICE_PAYLOAD;
-            RtlZeroMemory(pRx->SliceBitmap, sizeof(pRx->SliceBitmap));
-        }
-        else if (pPkt->TotalSlices > 1 && (pPkt->SliceIndex + 1) < pPkt->TotalSlices && pPkt->cbSliceData > 0)
-        {
-            pRx->cbSliceStride = pPkt->cbSliceData;
-        }
-
-        ULONG stride = pRx->cbSliceStride ? pRx->cbSliceStride : MK_ETH_MAX_SLICE_PAYLOAD;
-        ULONG dstOffset = (ULONG)pPkt->SliceIndex * stride;
-        if ((dstOffset + pPkt->cbSliceData) <= pRx->cbExpectedTotal &&
-            (dstOffset + pPkt->cbSliceData) <= pRx->cbBufCap)
-        {
-            ULONG copyOffset = sizeof(MK_ETH_FRAME_HDR) + sizeof(MK_ETH_PACKET_HDR);
-            RtlCopyMemory(pRx->pBuf + dstOffset, (PUCHAR)pFrame + copyOffset, pPkt->cbSliceData);
-
-            USHORT sliceIdx = pPkt->SliceIndex;
-            ULONG64 bitMask = 1ULL << (sliceIdx & 63);
-            if ((pRx->SliceBitmap[sliceIdx >> 6] & bitMask) == 0)
+            pRx->cbSliceStride = expectedStride;
+            RtlCopyMemory(pRx->ClientMac, effectiveClientMac, 6);
+            if (pPkt->TotalSlices > 1)
             {
-                pRx->SliceBitmap[sliceIdx >> 6] |= bitMask;
-                pRx->cbCurrent += pPkt->cbSliceData;
-                pRx->cSlicesReceived++;
-            }
-
-            if (pRx->cSlicesReceived == pRx->cSlicesExpected &&
-                pRx->cbCurrent == pRx->cbExpectedTotal &&
-                pRx->cbExpectedTotal > 0)
-            {
-                pRx->State = MK_ETH_RX_SLOT_READY;
-                InterlockedIncrement(&g_EthServer.cRxReady);
-                InterlockedExchange(&g_EthServer.ActiveConnections, 1);
-                if (!g_EthServer.fWorkerSpinning)
-                {
-                    KeSetEvent(&g_EthServer.WorkerWakeEvent, IO_NETWORK_INCREMENT, FALSE);
-                }
+                RtlZeroMemory(pRx->SliceBitmap, sizeof(pRx->SliceBitmap));
             }
         }
-        else if ((dstOffset + pPkt->cbSliceData) > MK_ETH_SERVER_MAX_PACKET_SIZE)
+
+        pRx->LastTouchTime100ns = now100ns;
+        RtlCopyMemory(g_EthServer.TargetClientMac, effectiveClientMac, 6);
+        g_EthServer.fTargetMacLearned = TRUE;
+        g_EthServer.pTargetAdapter = pBinding;
+
+        ULONG copyOffset = sizeof(MK_ETH_FRAME_HDR) + sizeof(MK_ETH_PACKET_HDR);
+        RtlCopyMemory(pRx->pBuf + (ULONG)dstOffset64, (PUCHAR)pFrame + copyOffset, pPkt->cbSliceData);
+
+        if (pPkt->TotalSlices == 1)
         {
-            ExceptionReporter::ReportFormat("EthServer_ConsumeFrame", STATUS_BUFFER_OVERFLOW,
-                                            "Slice reassembly overflow: seq=%u slice=%u/%u dstOffset=%u sliceLen=%u max=%u",
-                                            pPkt->dwSequence, (ULONG)pPkt->SliceIndex, (ULONG)pPkt->TotalSlices,
-                                            dstOffset, pPkt->cbSliceData, (ULONG)MK_ETH_SERVER_MAX_PACKET_SIZE);
+            pRx->cbCurrent = pPkt->cbSliceData;
+            pRx->cSlicesReceived = 1;
+        }
+        else
+        {
+            pRx->SliceBitmap[sliceIdx >> 6] |= bitMask;
+            pRx->cbCurrent += pPkt->cbSliceData;
+            pRx->cSlicesReceived++;
+        }
+
+        if (pRx->cSlicesReceived == pRx->cSlicesExpected &&
+            pRx->cbCurrent == pRx->cbExpectedTotal &&
+            pRx->cbExpectedTotal > 0)
+        {
+            ULONG repIdx = g_EthServer.ReplayCacheCursor & (MK_ETH_REPLAY_CACHE_SIZE - 1);
+            g_EthServer.ReplayCacheCursor++;
+            g_EthServer.ReplayCache[repIdx].dwSequence = pRx->dwSequence;
+            RtlCopyMemory(g_EthServer.ReplayCache[repIdx].ClientMac, pRx->ClientMac, 6);
+            g_EthServer.ReplayCache[repIdx].CompletedTime100ns = now100ns;
+            g_EthServer.ReplayCache[repIdx].Valid = 1;
+
+            pRx->State = MK_ETH_RX_SLOT_READY;
+            g_EthServer.LastRxActivity100ns = now100ns;
+            InterlockedIncrement(&g_EthServer.cRxReady);
+            InterlockedExchange(&g_EthServer.ActiveConnections, 1);
+            if (!(*(volatile BOOLEAN *)&g_EthServer.fWorkerSpinning))
+            {
+                fNeedWake = TRUE;
+            }
         }
     }
 
     KeReleaseInStackQueuedSpinLock(&lockHandle);
+
+    if (fNeedWake)
+    {
+        KeSetEvent(&g_EthServer.WorkerWakeEvent, IO_NETWORK_INCREMENT, FALSE);
+    }
+    if (pOldAdapterToRelease)
+    {
+        EthReleaseBindingRef(pOldAdapterToRelease);
+    }
 }
 
 /*
@@ -1342,44 +1607,72 @@ static BOOLEAN EthServer_TapSink(
     }
 
     PMK_ETH_PACKET_HDR pPkt = (PMK_ETH_PACKET_HDR)((PUCHAR)pFrame + sizeof(MK_ETH_FRAME_HDR));
-    if (pPkt->dwMagic != MK_ETH_SLICE_MAGIC || pPkt->Reserved == MK_ETH_FLAG_RESPONSE)
+    if (pPkt->dwMagic != MK_ETH_SLICE_MAGIC || pPkt->Reserved != MK_ETH_FLAG_REQUEST)
     {
         return FALSE;
     }
 
-    PMK_ETH_ADAPTER_BINDING pBinding = (PMK_ETH_ADAPTER_BINDING)MkDm_GetCurrentRxBinding();
-    if (!pBinding || !pBinding->fActive)
+    PMK_ETH_ADAPTER_BINDING pBinding = NULL;
+    KLOCK_QUEUE_HANDLE listLock;
+    KeAcquireInStackQueuedSpinLock(&g_EthServer.AdapterLock, &listLock);
+
+    PMK_ETH_ADAPTER_BINDING pHint = (PMK_ETH_ADAPTER_BINDING)MkDm_GetCurrentRxBinding();
+    if (pHint && EthAcquireBindingRef(pHint))
     {
-        pBinding = NULL;
-        KLOCK_QUEUE_HANDLE listLock;
-        KeAcquireInStackQueuedSpinLock(&g_EthServer.AdapterLock, &listLock);
+        pBinding = pHint;
+    }
+    if (!pBinding)
+    {
         for (PLIST_ENTRY pEntry = g_EthServer.AdapterList.Flink; pEntry != &g_EthServer.AdapterList; pEntry = pEntry->Flink)
         {
             PMK_ETH_ADAPTER_BINDING pCur = CONTAINING_RECORD(pEntry, MK_ETH_ADAPTER_BINDING, Link);
-            if (pCur->fActive && RtlEqualMemory(pCur->LocalMac, pEth->DstMac, 6))
+            if (pCur->fActive && RtlEqualMemory(pCur->LocalMac, pEth->DstMac, 6) && EthAcquireBindingRef(pCur))
             {
                 pBinding = pCur;
                 break;
             }
         }
-        if (!pBinding && !IsListEmpty(&g_EthServer.AdapterList))
-        {
-            pBinding = CONTAINING_RECORD(g_EthServer.AdapterList.Flink, MK_ETH_ADAPTER_BINDING, Link);
-        }
-        KeReleaseInStackQueuedSpinLock(&listLock);
     }
-
     if (!pBinding)
     {
-        pBinding = g_EthServer.pTargetAdapter;
+        for (PLIST_ENTRY pEntry = g_EthServer.AdapterList.Flink; pEntry != &g_EthServer.AdapterList; pEntry = pEntry->Flink)
+        {
+            PMK_ETH_ADAPTER_BINDING pCur = CONTAINING_RECORD(pEntry, MK_ETH_ADAPTER_BINDING, Link);
+            if (EthAcquireBindingRef(pCur))
+            {
+                pBinding = pCur;
+                break;
+            }
+        }
     }
+    KeReleaseInStackQueuedSpinLock(&listLock);
+
     if (!pBinding)
     {
         return FALSE;
     }
 
     EthServer_ConsumeFrame(pBinding, pFrame, cbFrame);
+    EthReleaseBindingRef(pBinding);
     return TRUE;
+}
+
+// 慢路径：跨 MDL 碎片化帧线性化（下沉 1600B 栈缓冲，严守 ADR-0039 DPC 栈深 <1.5KB 红线）
+static __declspec(noinline) VOID EthReceiveLinearizeSlowPath(
+    _In_ PMK_ETH_ADAPTER_BINDING pBinding,
+    _In_ PNET_BUFFER pNb,
+    _In_ ULONG DataLength)
+{
+    UCHAR FrameBuffer[1600];
+    if (DataLength > sizeof(FrameBuffer))
+    {
+        return;
+    }
+    PUCHAR pData = (PUCHAR)NdisGetDataBuffer(pNb, DataLength, FrameBuffer, 1, 0);
+    if (pData)
+    {
+        EthServer_ConsumeFrame(pBinding, pData, DataLength);
+    }
 }
 
 static VOID EthProtocolReceiveNetBufferLists(
@@ -1396,6 +1689,7 @@ static VOID EthProtocolReceiveNetBufferLists(
 
     if (g_EthServer.fRunning && pBinding && pBinding->fActive)
     {
+        USHORT targetEtherTypeNet = (USHORT)((g_EthServer.EtherType >> 8) | (g_EthServer.EtherType << 8));
         for (PNET_BUFFER_LIST pCurrNbl = NetBufferLists; pCurrNbl != NULL; pCurrNbl = NET_BUFFER_LIST_NEXT_NBL(pCurrNbl))
         {
             for (PNET_BUFFER pNb = NET_BUFFER_LIST_FIRST_NB(pCurrNbl); pNb != NULL; pNb = NET_BUFFER_NEXT_NB(pNb))
@@ -1403,15 +1697,23 @@ static VOID EthProtocolReceiveNetBufferLists(
                 ULONG DataLength = NET_BUFFER_DATA_LENGTH(pNb);
                 if (DataLength >= sizeof(MK_ETH_FRAME_HDR) + sizeof(MK_ETH_PACKET_HDR) && DataLength <= 9216)
                 {
-                    UCHAR FrameBuffer[1600];
-                    PUCHAR pData = (PUCHAR)NdisGetDataBuffer(pNb, DataLength, NULL, 1, 0);
-                    if (pData == NULL && DataLength <= sizeof(FrameBuffer))
+                    // 先仅检 14B 以太网头，剔除全系统无关流量，避免整帧线性化拷贝
+                    UCHAR ethHdrStorage[sizeof(MK_ETH_FRAME_HDR)];
+                    PMK_ETH_FRAME_HDR pEthHdr = (PMK_ETH_FRAME_HDR)NdisGetDataBuffer(pNb, sizeof(MK_ETH_FRAME_HDR), ethHdrStorage, 1, 0);
+                    if (!pEthHdr || pEthHdr->EtherType != targetEtherTypeNet ||
+                        RtlEqualMemory(pEthHdr->SrcMac, pBinding->LocalMac, 6))
                     {
-                        pData = (PUCHAR)NdisGetDataBuffer(pNb, DataLength, FrameBuffer, 1, 0);
+                        continue;
                     }
+
+                    PUCHAR pData = (PUCHAR)NdisGetDataBuffer(pNb, DataLength, NULL, 1, 0);
                     if (pData)
                     {
                         EthServer_ConsumeFrame(pBinding, pData, DataLength);
+                    }
+                    else if (DataLength <= 1600)
+                    {
+                        EthReceiveLinearizeSlowPath(pBinding, pNb, DataLength);
                     }
                 }
             }
@@ -1445,8 +1747,8 @@ static VOID EthProtocolSendNetBufferListsComplete(
         PMK_ETH_TX_SLOT pSlot = (PMK_ETH_TX_SLOT)pCurr->ProtocolReserved[0];
         if (pSlot)
         {
-            // 常驻预分配 NBL：直接归还槽位，零 NdisFreeNetBufferList 开销
-            InterlockedExchange(&pSlot->fInUse, 0);
+            // 常驻预分配 NBL：直接归还位图槽位，零 NdisFreeNetBufferList 开销
+            EthReleaseTxSlot(pSlot);
         }
         else
         {
@@ -1462,6 +1764,7 @@ static VOID EthProtocolSendNetBufferListsComplete(
             }
             NdisFreeNetBufferList(pCurr);
         }
+        EthTxInFlightDec();
         pCurr = pNext;
     }
 }
@@ -1474,43 +1777,82 @@ static VOID EthProtocolStatusEx(
     UNREFERENCED_PARAMETER(StatusIndication);
 }
 
-static PMK_ETH_TX_SLOT EthAcquireTxSlot(VOID)
+// 16x64b 位图批量抢占常驻 TX 槽位（覆盖全 1024 槽，单次 CAS 可抢占同字多个槽位）
+static ULONG EthAcquireTxSlotsBatch(
+    _Out_writes_(cWant) PMK_ETH_TX_SLOT *ppOutSlots,
+    _In_ ULONG cWant)
 {
-    if (!g_EthServer.pTxFrameMemory)
+    if (!g_EthServer.pTxFrameMemory || !ppOutSlots || cWant == 0)
     {
-        return NULL;
+        return 0;
     }
-    for (ULONG retry = 0; retry < 16; ++retry)
+
+    ULONG cGot = 0;
+    for (ULONG retry = 0; retry < 16 && cGot < cWant; ++retry)
     {
-        ULONG startIdx = g_EthServer.TxSlotCursor;
-        for (ULONG step = 0; step < 256; ++step)
+        ULONG startWord = g_EthServer.TxBitmapCursor & (MK_ETH_TX_BITMAP_WORDS - 1);
+        for (ULONG step = 0; step < MK_ETH_TX_BITMAP_WORDS && cGot < cWant; ++step)
         {
-            ULONG idx = (startIdx + step) & (MK_ETH_TX_POOL_COUNT - 1);
-            PMK_ETH_TX_SLOT pSlot = &g_EthServer.TxSlots[idx];
-            if (pSlot->pMdl && pSlot->pFrameBuf && pSlot->pNbl &&
-                InterlockedCompareExchange(&pSlot->fInUse, 1, 0) == 0)
+            ULONG w = (startWord + step) & (MK_ETH_TX_BITMAP_WORDS - 1);
+            for (;;)
             {
-                g_EthServer.TxSlotCursor = (idx + 1) & (MK_ETH_TX_POOL_COUNT - 1);
-                return pSlot;
+                LONG64 word = *(volatile LONG64 *)&g_EthServer.TxFreeBitmap[w];
+                if (word == 0)
+                {
+                    break;
+                }
+
+                ULONG64 rem = (ULONG64)word;
+                ULONG64 takeMask = 0;
+                ULONG takeIndices[MK_ETH_SEND_BATCH_SIZE];
+                ULONG cTake = 0;
+                ULONG cNeed = cWant - cGot;
+                if (cNeed > MK_ETH_SEND_BATCH_SIZE)
+                {
+                    cNeed = MK_ETH_SEND_BATCH_SIZE;
+                }
+
+                while (rem != 0 && cTake < cNeed)
+                {
+                    ULONG bitIdx = 0;
+                    _BitScanForward64(&bitIdx, rem);
+                    ULONG64 bit = 1ULL << bitIdx;
+                    rem &= ~bit;
+                    takeMask |= bit;
+                    takeIndices[cTake++] = (w << 6) | bitIdx;
+                }
+
+                if (InterlockedCompareExchange64(&g_EthServer.TxFreeBitmap[w], (LONG64)((ULONG64)word & ~takeMask), word) == word)
+                {
+                    for (ULONG i = 0; i < cTake; ++i)
+                    {
+                        ppOutSlots[cGot++] = &g_EthServer.TxSlots[takeIndices[i]];
+                    }
+                    g_EthServer.TxBitmapCursor = (w + 1) & (MK_ETH_TX_BITMAP_WORDS - 1);
+                    break;
+                }
+                _mm_pause();
             }
         }
-        if (!g_EthServer.fRunning)
+
+        if (cGot >= cWant || !g_EthServer.fRunning)
         {
             break;
         }
+        g_EthServer.TxBitmapCursor = (startWord + 1) & (MK_ETH_TX_BITMAP_WORDS - 1);
         for (ULONG p = 0; p < 32; ++p)
         {
             YieldProcessor();
         }
     }
-    return NULL;
+    return cGot;
 }
 
 /*
- * 未送达的发送批次回收：直连失败时 NBL 从未进入 Miniport，必须自行释放，
- * 否则卸载前会留下 NBL 池块（MDL 与池缓冲随批一起放掉）。
+ * 未送达的发送批次回收：直连失败或构造中途失败时回收所有 NBL/MDL/槽位。
+ * fDecInFlight=TRUE 表示该批次已计入 cTxInFlight（需同步递减并在归零时触发排空事件）。
  */
-static VOID EthServer_ReclaimBatch(_In_ PNET_BUFFER_LIST pBatchHead)
+static VOID EthServer_ReclaimBatch(_In_opt_ PNET_BUFFER_LIST pBatchHead, _In_ BOOLEAN fDecInFlight)
 {
     PNET_BUFFER_LIST pCurr = pBatchHead;
     while (pCurr != NULL)
@@ -1521,8 +1863,7 @@ static VOID EthServer_ReclaimBatch(_In_ PNET_BUFFER_LIST pBatchHead)
         PMK_ETH_TX_SLOT pSlot = (PMK_ETH_TX_SLOT)pCurr->ProtocolReserved[0];
         if (pSlot)
         {
-            // 常驻预分配 NBL：直接归还槽位
-            InterlockedExchange(&pSlot->fInUse, 0);
+            EthReleaseTxSlot(pSlot);
         }
         else
         {
@@ -1538,6 +1879,10 @@ static VOID EthServer_ReclaimBatch(_In_ PNET_BUFFER_LIST pBatchHead)
             }
             NdisFreeNetBufferList(pCurr);
         }
+        if (fDecInFlight)
+        {
+            EthTxInFlightDec();
+        }
         pCurr = pNext;
     }
 }
@@ -1549,14 +1894,14 @@ static VOID EthServer_ReclaimBatch(_In_ PNET_BUFFER_LIST pBatchHead)
  *   3) 不调用 DriverCore::TriggerUnload()，由 loader 读到状态后自己
  *      DeleteService / ControlService(STOP)，卸载时机交给 R3 决定。
  */
-static volatile BOOLEAN g_fFatalTeardownQueued = FALSE;
-static WORK_QUEUE_ITEM g_FatalTeardownItem;
-
 static VOID EthServer_FatalTeardownRoutine(_In_ PVOID Context)
 {
     UNREFERENCED_PARAMETER(Context);
     DBG("[*] EthServer: fatal teardown -> stop transport channel, keep device object for R3 status query");
-    EthServer_Stop(g_EthServer.UserVar);
+    EthServer_StopInternal(ETH_USER_VAR, TRUE);
+    TransportManager::NotifyModeStopped(MK_SERVER_MODE_RAW_ETH);
+    InterlockedExchange(&g_fFatalTeardownActive, 0);
+    KeSetEvent(&g_FatalTeardownDoneEvent, IO_NO_INCREMENT, FALSE);
     DBG("[*] EthServer: fatal teardown done (device object alive, waiting for loader DeleteService)");
 }
 
@@ -1579,46 +1924,62 @@ static VOID EthServer_DmFatal(_In_ ULONG Reason, _In_ NTSTATUS Status)
                                     Reason, Status);
 
     if (InterlockedCompareExchange(&g_fInitCompleted, 0, 0) != 0 &&
-        InterlockedCompareExchange(&g_fStopInProgress, 0, 0) == 0)
+        InterlockedCompareExchange(&g_fStopInProgress, 0, 0) == 0 &&
+        EnsureEthGlobalEventsInit(ETH_USER_VAR))
     {
-        if (!InterlockedExchange8((volatile CHAR *)&g_fFatalTeardownQueued, TRUE))
+        if (InterlockedCompareExchange(&g_fFatalTeardownActive, 1, 0) == 0)
         {
-            ExInitializeWorkItem(&g_FatalTeardownItem, EthServer_FatalTeardownRoutine, NULL);
-            ExQueueWorkItem(&g_FatalTeardownItem, DelayedWorkQueue);
+            KeClearEvent(&g_FatalTeardownDoneEvent);
+            if (InterlockedCompareExchange(&g_fStopInProgress, 0, 0) != 0)
+            {
+                InterlockedExchange(&g_fFatalTeardownActive, 0);
+                KeSetEvent(&g_FatalTeardownDoneEvent, IO_NO_INCREMENT, FALSE);
+            }
+            else
+            {
+                ExInitializeWorkItem(&g_FatalTeardownItem, EthServer_FatalTeardownRoutine, NULL);
+                ExQueueWorkItem(&g_FatalTeardownItem, DelayedWorkQueue);
+            }
         }
     }
 }
 
 /*
- * 发送批次：只走 Miniport 直连（绕过整条 NDIS 过滤器链）。
- * 没有 NdisSendNetBufferLists 兜底 —— 直连不可用即判死并卸载。
+ * 发送批次：走 Miniport 直连发送，发送前先计入 cTxInFlight 统一追踪常驻+动态在途 NBL。
  */
-static VOID EthServer_TransmitBatch(_In_ PMK_ETH_ADAPTER_BINDING pAdapter, _In_ PNET_BUFFER_LIST pBatchHead)
+static NTSTATUS EthServer_TransmitBatch(
+    _In_ PMK_ETH_ADAPTER_BINDING pAdapter,
+    _In_ PNET_BUFFER_LIST pBatchHead,
+    _In_ ULONG cBatchCount)
 {
-    if (!pBatchHead || !pAdapter || !pAdapter->BindingHandle)
+    if (!pBatchHead || cBatchCount == 0 || !pAdapter || !pAdapter->BindingHandle)
     {
         ExceptionReporter::ReportFormat("EthServer_TransmitBatch", STATUS_INVALID_PARAMETER,
-                                        "Invalid batch parameters (pBatchHead=0x%p, pAdapter=0x%p)",
-                                        pBatchHead, pAdapter);
+                                        "Invalid batch parameters (pBatchHead=0x%p, count=%u, pAdapter=0x%p)",
+                                        pBatchHead, cBatchCount, pAdapter);
         if (pBatchHead)
         {
-            EthServer_ReclaimBatch(pBatchHead);
+            EthServer_ReclaimBatch(pBatchHead, FALSE);
         }
-        return;
+        return STATUS_INVALID_PARAMETER;
     }
+
+    InterlockedExchangeAdd(&g_EthServer.cTxInFlight, (LONG)cBatchCount);
 
     BOOLEAN fHandled = FALSE;
     NTSTATUS Status = MkDm_Send(pBatchHead, 0, &fHandled);
     if (!NT_SUCCESS(Status) || !fHandled)
     {
+        NTSTATUS errSt = NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
         DBG("[x] EthServer: direct send rejected (status=0x%08X, handled=%u) -> reclaim + fatal", Status, fHandled);
-        ExceptionReporter::ReportFormat("EthServer_TransmitBatch",
-                                        NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status,
+        ExceptionReporter::ReportFormat("EthServer_TransmitBatch", errSt,
                                         "MkDm_Send rejected batch (status=0x%08X, handled=%u)",
                                         Status, (ULONG)fHandled);
-        EthServer_ReclaimBatch(pBatchHead);
-        EthServer_DmFatal(MK_DM_FAIL_TX, Status);
+        EthServer_ReclaimBatch(pBatchHead, TRUE);
+        EthServer_DmFatal(MK_DM_FAIL_TX, errSt);
+        return errSt;
     }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS EthServer_SendReply(
@@ -1628,7 +1989,8 @@ static NTSTATUS EthServer_SendReply(
     _In_ PUCHAR pData,
     _In_ ULONG cbData)
 {
-    if (!pAdapter || !pAdapter->fActive || !pAdapter->BindingHandle || !pData || cbData == 0)
+    if (!pAdapter || !pAdapter->fActive || !pAdapter->BindingHandle ||
+        !pDstMac || !pData || cbData == 0 || cbData > MK_ETH_SERVER_MAX_PACKET_SIZE)
     {
         ExceptionReporter::ReportFormat("EthServer_SendReply", STATUS_INVALID_PARAMETER,
                                         "Invalid parameters (pAdapter=0x%p, active=%u, pData=0x%p, cbData=%u)",
@@ -1636,133 +1998,179 @@ static NTSTATUS EthServer_SendReply(
         return STATUS_INVALID_PARAMETER;
     }
 
-    USHORT totalSlices = (USHORT)((cbData + MK_ETH_MAX_SLICE_PAYLOAD - 1) / MK_ETH_MAX_SLICE_PAYLOAD);
-    if (totalSlices == 0) totalSlices = 1;
+    ULONG totalSlices32 = (cbData + MK_ETH_MAX_SLICE_PAYLOAD - 1) / MK_ETH_MAX_SLICE_PAYLOAD;
+    if (totalSlices32 == 0 || totalSlices32 > MK_ETH_MAX_SLICES)
+    {
+        ExceptionReporter::ReportFormat("EthServer_SendReply", STATUS_INVALID_BUFFER_SIZE,
+                                        "Slice count out of bounds (cbData=%u, totalSlices=%u, max=%u)",
+                                        cbData, totalSlices32, (ULONG)MK_ETH_MAX_SLICES);
+        return STATUS_INVALID_BUFFER_SIZE;
+    }
+    USHORT totalSlices = (USHORT)totalSlices32;
+
+    // 预构造 42B L2+协议头模板，循环内单次拷贝并仅更新 SliceIndex/cbSliceData
+    #pragma pack(push, 1)
+    struct
+    {
+        MK_ETH_FRAME_HDR Eth;
+        MK_ETH_PACKET_HDR Pkt;
+    } hdrTpl;
+    #pragma pack(pop)
+
+    USHORT etherTypeNet = (USHORT)((g_EthServer.EtherType >> 8) | (g_EthServer.EtherType << 8));
+    RtlCopyMemory(hdrTpl.Eth.DstMac, pDstMac, 6);
+    RtlCopyMemory(hdrTpl.Eth.SrcMac, pAdapter->LocalMac, 6);
+    hdrTpl.Eth.EtherType = etherTypeNet;
+    hdrTpl.Pkt.dwMagic = MK_ETH_SLICE_MAGIC;
+    hdrTpl.Pkt.dwSequence = dwSequence;
+    hdrTpl.Pkt.SliceIndex = 0;
+    hdrTpl.Pkt.TotalSlices = totalSlices;
+    hdrTpl.Pkt.cbOriginalTotal = cbData;
+    hdrTpl.Pkt.cbSliceData = 0;
+    RtlCopyMemory(hdrTpl.Pkt.ClientMac, pDstMac, 6);
+    hdrTpl.Pkt.Reserved = MK_ETH_FLAG_RESPONSE;
 
     ULONG cbRemaining = cbData;
     ULONG cbOffset = 0;
-    USHORT etherTypeNet = (USHORT)((g_EthServer.EtherType >> 8) | (g_EthServer.EtherType << 8));
+    USHORT sliceIdx = 0;
 
-    PNET_BUFFER_LIST pBatchHead = NULL;
-    PNET_BUFFER_LIST pBatchTail = NULL;
-    ULONG cBatchCount = 0;
-
-    for (USHORT sliceIdx = 0; sliceIdx < totalSlices; ++sliceIdx)
+    while (sliceIdx < totalSlices)
     {
-        ULONG cbSlice = (cbRemaining > MK_ETH_MAX_SLICE_PAYLOAD) ? MK_ETH_MAX_SLICE_PAYLOAD : cbRemaining;
-        ULONG cbRawLen = sizeof(MK_ETH_FRAME_HDR) + sizeof(MK_ETH_PACKET_HDR) + cbSlice;
-        ULONG cbFrameTotal = (cbRawLen < 60) ? 60 : cbRawLen;
-
-        PUCHAR pFrameBuf = NULL;
-        PNET_BUFFER_LIST pNbl = NULL;
-        PMK_ETH_TX_SLOT pSlot = EthAcquireTxSlot();
-
-        if (pSlot)
+        if (!g_EthServer.fRunning || !pAdapter->fActive)
         {
-            // 复用常驻预分配 NBL/NB/MDL：0 池分配、0 NdisAllocateNetBufferAndNetBufferList 开销
-            pFrameBuf = pSlot->pFrameBuf;
-            pNbl = pSlot->pNbl;
-            NET_BUFFER_LIST_NEXT_NBL(pNbl) = NULL;
-            pNbl->Status = NDIS_STATUS_SUCCESS;
-            pNbl->ProtocolReserved[0] = pSlot;
-            PNET_BUFFER pNb = NET_BUFFER_LIST_FIRST_NB(pNbl);
-            NET_BUFFER_FIRST_MDL(pNb) = pSlot->pMdl;
-            NET_BUFFER_CURRENT_MDL(pNb) = pSlot->pMdl;
-            NET_BUFFER_CURRENT_MDL_OFFSET(pNb) = 0;
-            NET_BUFFER_DATA_OFFSET(pNb) = 0;
-            NET_BUFFER_DATA_LENGTH(pNb) = cbFrameTotal;
+            return STATUS_CANCELLED;
         }
-        if (!pSlot)
+
+        ULONG slicesLeft = (ULONG)(totalSlices - sliceIdx);
+        ULONG batchNeed = (slicesLeft > MK_ETH_SEND_BATCH_SIZE) ? MK_ETH_SEND_BATCH_SIZE : slicesLeft;
+
+        PMK_ETH_TX_SLOT batchSlots[MK_ETH_SEND_BATCH_SIZE];
+        ULONG cAcquired = EthAcquireTxSlotsBatch(batchSlots, batchNeed);
+
+        PNET_BUFFER_LIST pBatchHead = NULL;
+        PNET_BUFFER_LIST pBatchTail = NULL;
+        ULONG cBatchCount = 0;
+        NTSTATUS batchBuildStatus = STATUS_SUCCESS;
+
+        for (ULONG b = 0; b < batchNeed; ++b)
         {
-            pFrameBuf = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, cbFrameTotal, MK_ETH_POOL_TAG);
-            if (!pFrameBuf)
+            ULONG cbSlice = (cbRemaining > MK_ETH_MAX_SLICE_PAYLOAD) ? MK_ETH_MAX_SLICE_PAYLOAD : cbRemaining;
+            ULONG cbRawLen = sizeof(MK_ETH_FRAME_HDR) + sizeof(MK_ETH_PACKET_HDR) + cbSlice;
+            ULONG cbFrameTotal = (cbRawLen < 60) ? 60 : cbRawLen;
+
+            PUCHAR pFrameBuf = NULL;
+            PNET_BUFFER_LIST pNbl = NULL;
+            PMK_ETH_TX_SLOT pSlot = (b < cAcquired) ? batchSlots[b] : NULL;
+
+            if (pSlot)
             {
-                ExceptionReporter::ReportFormat("EthServer_SendReply", STATUS_INSUFFICIENT_RESOURCES,
-                                                "ExAllocatePoolWithTag failed for fallback TX frame (slice=%u/%u, cbFrameTotal=%u)",
-                                                (ULONG)sliceIdx, (ULONG)totalSlices, cbFrameTotal);
-                break;
+                // 复用常驻预分配 NBL/NB/MDL：清空 NblFlags/Status 防止前次发送残留污染
+                pFrameBuf = pSlot->pFrameBuf;
+                pNbl = pSlot->pNbl;
+                NET_BUFFER_LIST_NEXT_NBL(pNbl) = NULL;
+                pNbl->NblFlags = 0;
+                pNbl->Status = NDIS_STATUS_SUCCESS;
+                pNbl->ProtocolReserved[0] = pSlot;
+                PNET_BUFFER pNb = NET_BUFFER_LIST_FIRST_NB(pNbl);
+                NET_BUFFER_FIRST_MDL(pNb) = pSlot->pMdl;
+                NET_BUFFER_CURRENT_MDL(pNb) = pSlot->pMdl;
+                NET_BUFFER_CURRENT_MDL_OFFSET(pNb) = 0;
+                NET_BUFFER_DATA_OFFSET(pNb) = 0;
+                NET_BUFFER_DATA_LENGTH(pNb) = cbFrameTotal;
             }
-            PMDL pMdl = IoAllocateMdl(pFrameBuf, cbFrameTotal, FALSE, FALSE, NULL);
-            if (!pMdl)
+            else
             {
-                ExceptionReporter::ReportFormat("EthServer_SendReply", STATUS_INSUFFICIENT_RESOURCES,
-                                                "IoAllocateMdl failed for fallback TX frame (slice=%u/%u, cbFrameTotal=%u)",
-                                                (ULONG)sliceIdx, (ULONG)totalSlices, cbFrameTotal);
-                ExFreePoolWithTag(pFrameBuf, MK_ETH_POOL_TAG);
-                break;
-            }
-            MmBuildMdlForNonPagedPool(pMdl);
+                pFrameBuf = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, cbFrameTotal, MK_ETH_POOL_TAG);
+                if (!pFrameBuf)
+                {
+                    ExceptionReporter::ReportFormat("EthServer_SendReply", STATUS_INSUFFICIENT_RESOURCES,
+                                                    "ExAllocatePoolWithTag failed for fallback TX frame (slice=%u/%u, cbFrameTotal=%u)",
+                                                    (ULONG)sliceIdx, (ULONG)totalSlices, cbFrameTotal);
+                    batchBuildStatus = STATUS_INSUFFICIENT_RESOURCES;
+                    break;
+                }
+                PMDL pMdl = IoAllocateMdl(pFrameBuf, cbFrameTotal, FALSE, FALSE, NULL);
+                if (!pMdl)
+                {
+                    ExceptionReporter::ReportFormat("EthServer_SendReply", STATUS_INSUFFICIENT_RESOURCES,
+                                                    "IoAllocateMdl failed for fallback TX frame (slice=%u/%u, cbFrameTotal=%u)",
+                                                    (ULONG)sliceIdx, (ULONG)totalSlices, cbFrameTotal);
+                    ExFreePoolWithTag(pFrameBuf, MK_ETH_POOL_TAG);
+                    batchBuildStatus = STATUS_INSUFFICIENT_RESOURCES;
+                    break;
+                }
+                MmBuildMdlForNonPagedPool(pMdl);
 
-            pNbl = NdisAllocateNetBufferAndNetBufferList(
-                g_EthServer.NblPoolHandle,
-                0,
-                0,
-                pMdl,
-                0,
-                cbFrameTotal);
-            if (!pNbl)
+                pNbl = NdisAllocateNetBufferAndNetBufferList(
+                    g_EthServer.NblPoolHandle,
+                    0,
+                    0,
+                    pMdl,
+                    0,
+                    cbFrameTotal);
+                if (!pNbl)
+                {
+                    ExceptionReporter::ReportFormat("EthServer_SendReply", STATUS_INSUFFICIENT_RESOURCES,
+                                                    "NdisAllocateNetBufferAndNetBufferList failed (slice=%u/%u, cbFrameTotal=%u)",
+                                                    (ULONG)sliceIdx, (ULONG)totalSlices, cbFrameTotal);
+                    IoFreeMdl(pMdl);
+                    ExFreePoolWithTag(pFrameBuf, MK_ETH_POOL_TAG);
+                    batchBuildStatus = STATUS_INSUFFICIENT_RESOURCES;
+                    break;
+                }
+                NET_BUFFER_LIST_NEXT_NBL(pNbl) = NULL;
+                pNbl->NblFlags = 0;
+                pNbl->Status = NDIS_STATUS_SUCCESS;
+                pNbl->ProtocolReserved[0] = NULL;
+            }
+
+            if (cbRawLen < 60)
             {
-                ExceptionReporter::ReportFormat("EthServer_SendReply", STATUS_INSUFFICIENT_RESOURCES,
-                                                "NdisAllocateNetBufferAndNetBufferList failed (slice=%u/%u, cbFrameTotal=%u)",
-                                                (ULONG)sliceIdx, (ULONG)totalSlices, cbFrameTotal);
-                IoFreeMdl(pMdl);
-                ExFreePoolWithTag(pFrameBuf, MK_ETH_POOL_TAG);
-                break;
+                RtlZeroMemory(pFrameBuf + cbRawLen, 60 - cbRawLen);
             }
-            NET_BUFFER_LIST_NEXT_NBL(pNbl) = NULL;
-            pNbl->ProtocolReserved[0] = NULL;
+
+            hdrTpl.Pkt.SliceIndex = sliceIdx;
+            hdrTpl.Pkt.cbSliceData = cbSlice;
+            RtlCopyMemory(pFrameBuf, &hdrTpl, sizeof(hdrTpl));
+            RtlCopyMemory(pFrameBuf + sizeof(hdrTpl), pData + cbOffset, cbSlice);
+
+            pNbl->SourceHandle = pAdapter->BindingHandle;
+            if (!pBatchHead)
+            {
+                pBatchHead = pNbl;
+                pBatchTail = pNbl;
+            }
+            else
+            {
+                NET_BUFFER_LIST_NEXT_NBL(pBatchTail) = pNbl;
+                pBatchTail = pNbl;
+            }
+            cBatchCount++;
+
+            cbRemaining -= cbSlice;
+            cbOffset += cbSlice;
+            sliceIdx++;
         }
 
-        if (cbRawLen < 60)
+        if (!NT_SUCCESS(batchBuildStatus))
         {
-            RtlZeroMemory(pFrameBuf + cbRawLen, 60 - cbRawLen);
+            // 释放尚未入链的预抢占常驻槽位并回收当前残缺批次，严禁发出残包
+            for (ULONG remSlot = cBatchCount; remSlot < cAcquired; ++remSlot)
+            {
+                EthReleaseTxSlot(batchSlots[remSlot]);
+            }
+            if (pBatchHead)
+            {
+                EthServer_ReclaimBatch(pBatchHead, FALSE);
+            }
+            return batchBuildStatus;
         }
 
-        PMK_ETH_FRAME_HDR pEthHdr = (PMK_ETH_FRAME_HDR)pFrameBuf;
-        RtlCopyMemory(pEthHdr->DstMac, pDstMac, 6);
-        RtlCopyMemory(pEthHdr->SrcMac, pAdapter->LocalMac, 6);
-        pEthHdr->EtherType = etherTypeNet;
-
-        PMK_ETH_PACKET_HDR pPktHdr = (PMK_ETH_PACKET_HDR)(pFrameBuf + sizeof(MK_ETH_FRAME_HDR));
-        pPktHdr->dwMagic = MK_ETH_SLICE_MAGIC;
-        pPktHdr->dwSequence = dwSequence;
-        pPktHdr->SliceIndex = sliceIdx;
-        pPktHdr->TotalSlices = totalSlices;
-        pPktHdr->cbOriginalTotal = cbData;
-        pPktHdr->cbSliceData = cbSlice;
-        RtlCopyMemory(pPktHdr->ClientMac, pDstMac, 6);
-        pPktHdr->Reserved = MK_ETH_FLAG_RESPONSE;
-
-        RtlCopyMemory(pFrameBuf + sizeof(MK_ETH_FRAME_HDR) + sizeof(MK_ETH_PACKET_HDR), pData + cbOffset, cbSlice);
-
-        pNbl->SourceHandle = pAdapter->BindingHandle;
-        if (!pBatchHead)
+        NTSTATUS txStatus = EthServer_TransmitBatch(pAdapter, pBatchHead, cBatchCount);
+        if (!NT_SUCCESS(txStatus))
         {
-            pBatchHead = pNbl;
-            pBatchTail = pNbl;
+            return txStatus;
         }
-        else
-        {
-            NET_BUFFER_LIST_NEXT_NBL(pBatchTail) = pNbl;
-            pBatchTail = pNbl;
-        }
-        cBatchCount++;
-
-        cbRemaining -= cbSlice;
-        cbOffset += cbSlice;
-
-        if (cBatchCount >= MK_ETH_SEND_BATCH_SIZE)
-        {
-            EthServer_TransmitBatch(pAdapter, pBatchHead);
-            pBatchHead = NULL;
-            pBatchTail = NULL;
-            cBatchCount = 0;
-        }
-    }
-
-    if (pBatchHead)
-    {
-        EthServer_TransmitBatch(pAdapter, pBatchHead);
     }
 
     return STATUS_SUCCESS;
@@ -1780,15 +2188,15 @@ static VOID EthWorkerThreadRoutine(_In_ PVOID Context)
 
     while (g_EthServer.fRunning)
     {
-        if (InterlockedCompareExchange(&g_EthServer.cRxReady, 0, 0) == 0)
+        if (*(volatile LONG *)&g_EthServer.cRxReady == 0)
         {
             InterlockedExchange8((volatile CHAR *)&g_EthServer.fWorkerSpinning, TRUE);
-            // 基于 RDTSC 的有界短自旋（活跃 120us / 空闲 15us），避免实时优先级长时间占核影响游戏帧率
-            ULONG64 maxTsc = (g_EthServer.ActiveConnections != 0) ? 360000ULL : 45000ULL;
+            // 基于 RDTSC 的有界短自旋（活跃 120us / 空闲 15us），采用普通 volatile 读消除跨核 RFO 风暴
+            ULONG64 maxTsc = (*(volatile LONG *)&g_EthServer.ActiveConnections != 0) ? 360000ULL : 45000ULL;
             ULONG64 tStart = __rdtsc();
             while ((__rdtsc() - tStart) < maxTsc)
             {
-                if (InterlockedCompareExchange(&g_EthServer.cRxReady, 0, 0) != 0 || !g_EthServer.fRunning)
+                if (*(volatile LONG *)&g_EthServer.cRxReady != 0 || !g_EthServer.fRunning)
                 {
                     break;
                 }
@@ -1796,23 +2204,29 @@ static VOID EthWorkerThreadRoutine(_In_ PVOID Context)
             }
             InterlockedExchange8((volatile CHAR *)&g_EthServer.fWorkerSpinning, FALSE);
 
-            if (InterlockedCompareExchange(&g_EthServer.cRxReady, 0, 0) == 0)
+            if (*(volatile LONG *)&g_EthServer.cRxReady == 0)
             {
+                // 空闲超时后自动复位 ActiveConnections，消除粘滞高自旋状态
+                if (*(volatile LONG *)&g_EthServer.ActiveConnections != 0)
+                {
+                    ULONG64 now100ns = KeQueryInterruptTime();
+                    ULONG64 lastAct = g_EthServer.LastRxActivity100ns;
+                    if (now100ns > lastAct && (now100ns - lastAct) >= MK_ETH_IDLE_CONN_TIMEOUT_100NS)
+                    {
+                        InterlockedExchange(&g_EthServer.ActiveConnections, 0);
+                    }
+                }
                 MkDm_Refresh();
             }
         }
 
-        if (InterlockedCompareExchange(&g_EthServer.cRxReady, 0, 0) == 0)
+        if (*(volatile LONG *)&g_EthServer.cRxReady == 0)
         {
             NTSTATUS WaitStatus = KeWaitForMultipleObjects(2, WaitObjects, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
             if (WaitStatus == STATUS_WAIT_0 || !g_EthServer.fRunning)
             {
                 break;
             }
-        }
-        else
-        {
-            KeClearEvent(&g_EthServer.WorkerWakeEvent);
         }
 
         KLOCK_QUEUE_HANDLE lockHandle;
@@ -1842,12 +2256,14 @@ static VOID EthWorkerThreadRoutine(_In_ PVOID Context)
         ULONG dwSeq = pRx->dwSequence;
         UCHAR clientMac[6];
         RtlCopyMemory(clientMac, pRx->ClientMac, 6);
+        // 移交适配器引用所有权给当前 Worker 局部处理周期
         PMK_ETH_ADAPTER_BINDING pRecvAdapter = pRx->pAdapter;
+        pRx->pAdapter = NULL;
         PUCHAR pReqBuf = pRx->pBuf;
 
         KeReleaseInStackQueuedSpinLock(&lockHandle);
 
-        if (cbIn > 0 && cbIn <= MK_ETH_SERVER_MAX_PACKET_SIZE && pReqBuf)
+        if (cbIn >= sizeof(LEECHRPC_MSG_HDR) && cbIn <= MK_ETH_SERVER_MAX_PACKET_SIZE && pReqBuf)
         {
             PUCHAR pbOut = NULL;
             ULONG cbOut = 0;
@@ -1861,7 +2277,7 @@ static VOID EthWorkerThreadRoutine(_In_ PVOID Context)
                 g_EthServer.pDirectOutBuf,
                 MK_ETH_SERVER_MAX_PACKET_SIZE);
 
-            // 命令执行完毕，复位当前槽位并归还给 DPC 复用（期间另一槽已可并行组装下一请求）
+            // 命令执行完毕，复位当前槽位并归还给 DPC 复用
             RtlZeroMemory(pReqBuf, sizeof(LEECHRPC_MSG_HDR));
             KeAcquireInStackQueuedSpinLock(&g_EthServer.RecvLock, &lockHandle);
             pRx->cbCurrent = 0;
@@ -1877,21 +2293,29 @@ static VOID EthWorkerThreadRoutine(_In_ PVOID Context)
                 KLOCK_QUEUE_HANDLE listLock;
                 KeAcquireInStackQueuedSpinLock(&g_EthServer.AdapterLock, &listLock);
 
-                if (pRecvAdapter && pRecvAdapter->fActive)
+                if (pRecvAdapter && EthAcquireBindingRef(pRecvAdapter))
                 {
                     pTargetAdapter = pRecvAdapter;
                 }
-                else if (!IsListEmpty(&g_EthServer.AdapterList))
+                else
                 {
-                    PLIST_ENTRY pEntry = g_EthServer.AdapterList.Flink;
-                    pTargetAdapter = CONTAINING_RECORD(pEntry, MK_ETH_ADAPTER_BINDING, Link);
+                    for (PLIST_ENTRY pEntry = g_EthServer.AdapterList.Flink; pEntry != &g_EthServer.AdapterList; pEntry = pEntry->Flink)
+                    {
+                        PMK_ETH_ADAPTER_BINDING pCur = CONTAINING_RECORD(pEntry, MK_ETH_ADAPTER_BINDING, Link);
+                        if (EthAcquireBindingRef(pCur))
+                        {
+                            pTargetAdapter = pCur;
+                            break;
+                        }
+                    }
                 }
 
                 KeReleaseInStackQueuedSpinLock(&listLock);
 
-                if (pTargetAdapter && pTargetAdapter->fActive)
+                if (pTargetAdapter)
                 {
                     EthServer_SendReply(pTargetAdapter, clientMac, dwSeq, pbOut, cbOut);
+                    EthReleaseBindingRef(pTargetAdapter);
                 }
                 else
                 {
@@ -1916,7 +2340,7 @@ static VOID EthWorkerThreadRoutine(_In_ PVOID Context)
 
             if (pbOut && pbOut != g_EthServer.pDirectOutBuf)
             {
-                ExFreePool(pbOut);
+                ExFreePoolWithTag(pbOut, LC_POOL_TAG);
             }
         }
         else
@@ -1928,6 +2352,11 @@ static VOID EthWorkerThreadRoutine(_In_ PVOID Context)
             pRx->cSlicesExpected = 0;
             pRx->State = MK_ETH_RX_SLOT_IDLE;
             KeReleaseInStackQueuedSpinLock(&lockHandle);
+        }
+
+        if (pRecvAdapter)
+        {
+            EthReleaseBindingRef(pRecvAdapter);
         }
     }
 
@@ -1951,11 +2380,12 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
         return STATUS_SUCCESS;
     }
 
+    EnsureEthGlobalEventsInit(UserVar);
+
     InterlockedExchange(&g_fInitCompleted, 0);
     InterlockedExchange(&g_ChannelFatalLatched, 0);
     InterlockedExchange(&g_ChannelFailReason, 0);
     InterlockedExchange(&g_ChannelFailStatus, 0);
-    InterlockedExchange8((volatile CHAR *)&g_fFatalTeardownQueued, FALSE);
     InterlockedExchange(&g_DiagBindCalls, 0);
     InterlockedExchange(&g_DiagBind8023, 0);
     InterlockedExchange(&g_DiagLastSkipMedia, -1);
@@ -1963,6 +2393,7 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
     InterlockedExchange(&g_DiagLastDmStatus, 0);
     InterlockedExchange(&g_DiagLastFilterStatus, 0);
 
+    RtlZeroMemory(&g_EthTransportContext, sizeof(g_EthTransportContext));
     RtlZeroMemory(&g_EthServer, sizeof(MK_ETH_SERVER));
     g_EthServer.UserVar = UserVar;
     g_EthServer.EtherType = (EtherType == 0) ? MK_ETH_SERVER_DEFAULT_ETHERTYPE : EtherType;
@@ -1971,9 +2402,11 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
     KeInitializeSpinLock(&g_EthServer.RecvLock);
     KeInitializeEvent(&g_EthServer.WorkerExitEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&g_EthServer.WorkerWakeEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&g_EthServer.TxDrainEvent, NotificationEvent, TRUE);
 
     // 方案 B：初始化 NDIS 底层直连模块（ndis.sys 范围/偏移表）。
-    // 先挂致命回调再初始化：Init 自身失败也必须能"提示失败 + 自动卸载"。
+    // 先置 fDmInitialized 并挂致命回调：Init 早期失败时 EthServer_Stop 绝不跳过 MkDm_Shutdown。
+    g_EthServer.fDmInitialized = TRUE;
     MkDm_SetFatalHandler(EthServer_DmFatal);
     NTSTATUS DmInitStatus = MkDm_Init(UserVar);
     if (!NT_SUCCESS(DmInitStatus))
@@ -2033,43 +2466,52 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
         NonPagedPoolNx,
         (SIZE_T)MK_ETH_TX_POOL_COUNT * MK_ETH_FRAME_BUF_STRIDE,
         MK_ETH_POOL_TAG);
-    if (g_EthServer.pTxFrameMemory)
-    {
-        RtlZeroMemory(g_EthServer.pTxFrameMemory, (SIZE_T)MK_ETH_TX_POOL_COUNT * MK_ETH_FRAME_BUF_STRIDE);
-        for (ULONG i = 0; i < MK_ETH_TX_POOL_COUNT; ++i)
-        {
-            PMK_ETH_TX_SLOT pSlot = &g_EthServer.TxSlots[i];
-            pSlot->fInUse = 0;
-            pSlot->pFrameBuf = g_EthServer.pTxFrameMemory + (SIZE_T)i * MK_ETH_FRAME_BUF_STRIDE;
-            pSlot->pMdl = IoAllocateMdl(pSlot->pFrameBuf, MK_ETH_FRAME_BUF_STRIDE, FALSE, FALSE, NULL);
-            if (pSlot->pMdl)
-            {
-                MmBuildMdlForNonPagedPool(pSlot->pMdl);
-                pSlot->pNbl = NdisAllocateNetBufferAndNetBufferList(
-                    g_EthServer.NblPoolHandle,
-                    0,
-                    0,
-                    pSlot->pMdl,
-                    0,
-                    MK_ETH_FRAME_BUF_STRIDE);
-                if (pSlot->pNbl)
-                {
-                    NET_BUFFER_LIST_NEXT_NBL(pSlot->pNbl) = NULL;
-                    pSlot->pNbl->ProtocolReserved[0] = pSlot;
-                }
-            }
-            else
-            {
-                ExceptionReporter::ReportFormat("EthServer_Init", STATUS_INSUFFICIENT_RESOURCES,
-                                                "IoAllocateMdl failed for preallocated TX slot %u", i);
-            }
-        }
-    }
-    else
+    if (!g_EthServer.pTxFrameMemory)
     {
         ExceptionReporter::ReportFormat("EthServer_Init", STATUS_INSUFFICIENT_RESOURCES,
                                         "ExAllocatePoolWithTag failed for pTxFrameMemory (count=%u, stride=%u)",
                                         (ULONG)MK_ETH_TX_POOL_COUNT, (ULONG)MK_ETH_FRAME_BUF_STRIDE);
+        EthServer_Stop(UserVar);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(g_EthServer.pTxFrameMemory, (SIZE_T)MK_ETH_TX_POOL_COUNT * MK_ETH_FRAME_BUF_STRIDE);
+    for (ULONG w = 0; w < MK_ETH_TX_BITMAP_WORDS; ++w)
+    {
+        g_EthServer.TxFreeBitmap[w] = 0;
+    }
+    for (ULONG i = 0; i < MK_ETH_TX_POOL_COUNT; ++i)
+    {
+        PMK_ETH_TX_SLOT pSlot = &g_EthServer.TxSlots[i];
+        pSlot->SlotIdx = i;
+        pSlot->pFrameBuf = g_EthServer.pTxFrameMemory + (SIZE_T)i * MK_ETH_FRAME_BUF_STRIDE;
+        pSlot->pMdl = IoAllocateMdl(pSlot->pFrameBuf, MK_ETH_FRAME_BUF_STRIDE, FALSE, FALSE, NULL);
+        if (!pSlot->pMdl)
+        {
+            ExceptionReporter::ReportFormat("EthServer_Init", STATUS_INSUFFICIENT_RESOURCES,
+                                            "IoAllocateMdl failed for preallocated TX slot %u", i);
+            EthServer_Stop(UserVar);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        MmBuildMdlForNonPagedPool(pSlot->pMdl);
+        pSlot->pNbl = NdisAllocateNetBufferAndNetBufferList(
+            g_EthServer.NblPoolHandle,
+            0,
+            0,
+            pSlot->pMdl,
+            0,
+            MK_ETH_FRAME_BUF_STRIDE);
+        if (!pSlot->pNbl)
+        {
+            ExceptionReporter::ReportFormat("EthServer_Init", STATUS_INSUFFICIENT_RESOURCES,
+                                            "NdisAllocateNetBufferAndNetBufferList failed for preallocated TX slot %u", i);
+            EthServer_Stop(UserVar);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        NET_BUFFER_LIST_NEXT_NBL(pSlot->pNbl) = NULL;
+        pSlot->pNbl->NblFlags = 0;
+        pSlot->pNbl->ProtocolReserved[0] = pSlot;
+        g_EthServer.TxFreeBitmap[i >> 6] |= (LONG64)(1ULL << (i & 63));
     }
 
     NdisZeroMemory(&ProtChars, sizeof(NDIS_PROTOCOL_DRIVER_CHARACTERISTICS));
@@ -2180,8 +2622,23 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
 
     if (NT_SUCCESS(ThreadStatus))
     {
-        ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, &g_EthServer.pWorkerThread, NULL);
+        POBJECT_TYPE pThreadType = (PsThreadType != NULL) ? *PsThreadType : NULL;
+        NTSTATUS RefStatus = ObReferenceObjectByHandle(
+            hThread,
+            THREAD_ALL_ACCESS,
+            pThreadType,
+            KernelMode,
+            &g_EthServer.pWorkerThread,
+            NULL);
         ZwClose(hThread);
+        if (!NT_SUCCESS(RefStatus) || !g_EthServer.pWorkerThread)
+        {
+            DBG("[EthServer] ObReferenceObjectByHandle(WorkerThread) failed: 0x%08X", RefStatus);
+            ExceptionReporter::ReportFormat("EthServer_Init", RefStatus,
+                                            "ObReferenceObjectByHandle(WorkerThread) failed: status=0x%08X", RefStatus);
+            EthServer_Stop(UserVar);
+            return NT_SUCCESS(RefStatus) ? STATUS_UNSUCCESSFUL : RefStatus;
+        }
     }
     else
     {
@@ -2197,19 +2654,45 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
     return STATUS_SUCCESS;
 }
 
-VOID EthServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
+static VOID EthServer_StopInternal(_In_opt_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ BOOLEAN fFromFatalTeardown)
 {
-    UNREFERENCED_PARAMETER(UserVar);
+    PMACHENIKE_KERNEL_INTERFACE pUv = UserVar ? UserVar : ETH_USER_VAR;
+    BOOLEAN fHasGlobalEvents = EnsureEthGlobalEventsInit(pUv);
+
     if (InterlockedCompareExchange(&g_fStopInProgress, 1, 0) != 0)
     {
+        // 并发调用绝不早退：必须阻塞等待正在执行的停机与异步拆链彻底排空（ADR-0157）
+        if (fHasGlobalEvents)
+        {
+            KeWaitForSingleObject(&g_StopDoneEvent, Executive, KernelMode, FALSE, NULL);
+            if (!fFromFatalTeardown)
+            {
+                KeWaitForSingleObject(&g_FatalTeardownDoneEvent, Executive, KernelMode, FALSE, NULL);
+            }
+        }
         return;
     }
+
+    if (fHasGlobalEvents)
+    {
+        KeClearEvent(&g_StopDoneEvent);
+    }
+
     InterlockedExchange(&g_fInitCompleted, 0);
 
-    if (!g_EthServer.fRunning && !g_EthServer.ProtocolHandle && !g_EthServer.NblPoolHandle &&
-        !g_EthServer.pTxFrameMemory && !g_EthServer.RxSlots[0].pBuf && !g_EthServer.RxSlots[1].pBuf && !g_EthServer.pDirectOutBuf)
+    if (!g_EthServer.fRunning && !g_EthServer.fDmInitialized && !g_EthServer.ProtocolHandle &&
+        !g_EthServer.NblPoolHandle && !g_EthServer.pTxFrameMemory &&
+        !g_EthServer.RxSlots[0].pBuf && !g_EthServer.RxSlots[1].pBuf && !g_EthServer.pDirectOutBuf)
     {
         InterlockedExchange(&g_fStopInProgress, 0);
+        if (fHasGlobalEvents)
+        {
+            KeSetEvent(&g_StopDoneEvent, IO_NO_INCREMENT, FALSE);
+            if (!fFromFatalTeardown)
+            {
+                KeWaitForSingleObject(&g_FatalTeardownDoneEvent, Executive, KernelMode, FALSE, NULL);
+            }
+        }
         return;
     }
 
@@ -2224,15 +2707,24 @@ VOID EthServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
         ObDereferenceObject(pWorkerThread);
     }
 
-    for (ULONG i = 0; i < MK_ETH_TX_POOL_COUNT; ++i)
+    // 短暂等待在途 TX 自然完成（最多 200ms），随后由 MkDm_Shutdown + NdisDeregisterProtocolDriver 强刷全部在途包
+    if (*(volatile LONG *)&g_EthServer.cTxInFlight > 0)
     {
-        for (ULONG wait = 0; wait < 2000 && InterlockedCompareExchange(&g_EthServer.TxSlots[i].fInUse, 0, 0) != 0; ++wait)
+        KeClearEvent(&g_EthServer.TxDrainEvent);
+        if (*(volatile LONG *)&g_EthServer.cTxInFlight > 0)
         {
-            KeStallExecutionProcessor(50);
+            LARGE_INTEGER preWait;
+            preWait.QuadPart = -2000000LL; // 200ms
+            KeWaitForSingleObject(&g_EthServer.TxDrainEvent, Executive, KernelMode, FALSE, &preWait);
         }
     }
 
-    MkDm_Shutdown(UserVar);
+    if (g_EthServer.fDmInitialized)
+    {
+        MkDm_SetFatalHandler(NULL);
+        MkDm_Shutdown(pUv);
+        g_EthServer.fDmInitialized = FALSE;
+    }
 
     NDIS_HANDLE hProtocol = (NDIS_HANDLE)InterlockedExchangePointer((PVOID volatile *)&g_EthServer.ProtocolHandle, NULL);
     if (hProtocol)
@@ -2240,23 +2732,58 @@ VOID EthServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
         NdisDeregisterProtocolDriver(hProtocol);
     }
 
+    // 严格排空全部常驻 + 动态 TX NBL（cTxInFlight == 0）后才允许释放 NBL/MDL/TxFrameMemory/NblPool
+    while (InterlockedCompareExchange(&g_EthServer.cTxInFlight, 0, 0) > 0)
+    {
+        KeClearEvent(&g_EthServer.TxDrainEvent);
+        if (InterlockedCompareExchange(&g_EthServer.cTxInFlight, 0, 0) == 0)
+        {
+            break;
+        }
+        LARGE_INTEGER drainWait;
+        drainWait.QuadPart = -1000000LL; // 100ms
+        KeWaitForSingleObject(&g_EthServer.TxDrainEvent, Executive, KernelMode, FALSE, &drainWait);
+    }
+
+    // 释放 RxSlots 中可能残留的绑定引用与缓冲区
+    for (ULONG s = 0; s < MK_ETH_RX_SLOTS; ++s)
+    {
+        PMK_ETH_ADAPTER_BINDING pSlotAdapter = (PMK_ETH_ADAPTER_BINDING)InterlockedExchangePointer(
+            (PVOID volatile *)&g_EthServer.RxSlots[s].pAdapter, NULL);
+        if (pSlotAdapter)
+        {
+            EthReleaseBindingRef(pSlotAdapter);
+        }
+        PUCHAR pRecvBuf = (PUCHAR)InterlockedExchangePointer((PVOID volatile *)&g_EthServer.RxSlots[s].pBuf, NULL);
+        if (pRecvBuf)
+        {
+            ExFreePoolWithTag(pRecvBuf, MK_ETH_POOL_TAG);
+        }
+        g_EthServer.RxSlots[s].State = MK_ETH_RX_SLOT_IDLE;
+        g_EthServer.RxSlots[s].cSlicesExpected = 0;
+        g_EthServer.RxSlots[s].cSlicesReceived = 0;
+        g_EthServer.RxSlots[s].cbCurrent = 0;
+        g_EthServer.RxSlots[s].cbExpectedTotal = 0;
+    }
+
     KLOCK_QUEUE_HANDLE lockHandle;
     KeAcquireInStackQueuedSpinLock(&g_EthServer.AdapterLock, &lockHandle);
     while (!IsListEmpty(&g_EthServer.AdapterList))
     {
         PLIST_ENTRY pEntry = RemoveHeadList(&g_EthServer.AdapterList);
+        InitializeListHead(pEntry);
         PMK_ETH_ADAPTER_BINDING pBinding = CONTAINING_RECORD(pEntry, MK_ETH_ADAPTER_BINDING, Link);
         ExFreePoolWithTag(pBinding, MK_ETH_POOL_TAG);
     }
+    g_EthServer.pTargetAdapter = NULL;
     KeReleaseInStackQueuedSpinLock(&lockHandle);
 
+    for (ULONG w = 0; w < MK_ETH_TX_BITMAP_WORDS; ++w)
+    {
+        g_EthServer.TxFreeBitmap[w] = 0;
+    }
     for (ULONG i = 0; i < MK_ETH_TX_POOL_COUNT; ++i)
     {
-        for (ULONG wait = 0; wait < 1000 && InterlockedCompareExchange(&g_EthServer.TxSlots[i].fInUse, 0, 0) != 0; ++wait)
-        {
-            KeStallExecutionProcessor(10);
-        }
-
         PNET_BUFFER_LIST pNbl = (PNET_BUFFER_LIST)InterlockedExchangePointer((PVOID volatile *)&g_EthServer.TxSlots[i].pNbl, NULL);
         if (pNbl)
         {
@@ -2269,7 +2796,6 @@ VOID EthServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
         {
             IoFreeMdl(pMdl);
         }
-        g_EthServer.TxSlots[i].fInUse = 0;
     }
 
     PUCHAR pTxMem = (PUCHAR)InterlockedExchangePointer((PVOID volatile *)&g_EthServer.pTxFrameMemory, NULL);
@@ -2284,22 +2810,28 @@ VOID EthServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
         NdisFreeNetBufferListPool(hNblPool);
     }
 
-    for (ULONG s = 0; s < MK_ETH_RX_SLOTS; ++s)
-    {
-        PUCHAR pRecvBuf = (PUCHAR)InterlockedExchangePointer((PVOID volatile *)&g_EthServer.RxSlots[s].pBuf, NULL);
-        if (pRecvBuf)
-        {
-            ExFreePoolWithTag(pRecvBuf, MK_ETH_POOL_TAG);
-        }
-        g_EthServer.RxSlots[s].State = MK_ETH_RX_SLOT_IDLE;
-    }
-
     PUCHAR pOutBuf = (PUCHAR)InterlockedExchangePointer((PVOID volatile *)&g_EthServer.pDirectOutBuf, NULL);
     if (pOutBuf)
     {
         ExFreePoolWithTag(pOutBuf, MK_ETH_POOL_TAG);
     }
 
+    InterlockedExchange(&g_EthServer.ActiveConnections, 0);
+    RtlZeroMemory(&g_EthTransportContext, sizeof(g_EthTransportContext));
+
     InterlockedExchange(&g_fStopInProgress, 0);
+    if (fHasGlobalEvents)
+    {
+        KeSetEvent(&g_StopDoneEvent, IO_NO_INCREMENT, FALSE);
+        if (!fFromFatalTeardown)
+        {
+            KeWaitForSingleObject(&g_FatalTeardownDoneEvent, Executive, KernelMode, FALSE, NULL);
+        }
+    }
     DBG("[EthServer] Ethernet Server stopped and cleaned up");
+}
+
+VOID EthServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
+{
+    EthServer_StopInternal(UserVar, FALSE);
 }

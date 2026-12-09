@@ -14,6 +14,8 @@
 #define USBHUB_BULK_PIPE_TYPE       2
 #define USBHUB_MIN_PACKET_SIZE      64
 #define USBHUB_MAX_PACKET_SIZE      1024
+#define USBHUB_RECV_SLOT_COUNT      2
+#define USBHUB_SEND_SLOT_COUNT      4
 
 #ifdef __cplusplus
 extern "C"
@@ -56,6 +58,7 @@ NTSTATUS UsbHub_WaitReadSlot(
     _Out_opt_ PULONG pcbRead);
 
 VOID UsbHub_CancelReadSlots(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar);
+VOID UsbHub_CancelActiveIrps(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar);
 
 NTSTATUS UsbHub_BulkWriteAsync(
     _In_ MACHENIKE_KERNEL_INTERFACE *UserVar,

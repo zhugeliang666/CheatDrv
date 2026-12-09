@@ -43,7 +43,7 @@ typedef struct _LEECHRPC_COMPRESS_SLOT
 
 typedef struct _LEECHRPC_COMPRESS_CONTEXT
 {
-    BOOLEAN fValid;
+    volatile BOOLEAN fValid;
     volatile LONG iCompress;
     ULONG cbWorkspace;
     PFN_RtlGetCompressionWorkSpaceSize pfnRtlGetCompressionWorkSpaceSize;
@@ -114,6 +114,28 @@ static MACHENIKE_KERNEL_INTERFACE *g_pRpcUserVar = NULL;
 
 static __forceinline ULONG64 MkGetTickCount64(VOID) { return (SharedUserData->TickCountQuad * SharedUserData->TickCountMultiplier) >> 24; }
 
+static VOID LeechRPC_WaitSlotDrainLocked(_In_ ULONG slotIdx)
+{
+    // 防御性超时等待未决请求完成（最多等待 200ms），绝不陷入无休止死循环
+    ULONG waitAttempts = 0;
+    while (ctxLeechRpc.ClientList[slotIdx].cActiveRequests > 0 && waitAttempts < 40)
+    {
+        ExReleaseFastMutex(&ctxLeechRpc.LockClientList);
+        LARGE_INTEGER Delay;
+        Delay.QuadPart = -10 * 1000 * 5; // 5ms
+        if (ctxLeechRpc.UserVar && ctxLeechRpc.UserVar->Func.KeDelayExecutionThread)
+        {
+            ctxLeechRpc.UserVar->Func.KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        }
+        else
+        {
+            _mm_pause();
+        }
+        waitAttempts++;
+        ExAcquireFastMutex(&ctxLeechRpc.LockClientList);
+    }
+}
+
 static HANDLE LeechRPC_LcHandle_LookupEx(_In_ ULONG dwRpcClientID, _Out_opt_ PULONG pSlotIdx)
 {
     HANDLE hLC = NULL;
@@ -130,6 +152,7 @@ static HANDLE LeechRPC_LcHandle_LookupEx(_In_ ULONG dwRpcClientID, _Out_opt_ PUL
     {
         if (ctxLeechRpc.ClientList[i].dwRpcClientID == dwRpcClientID && ctxLeechRpc.ClientList[i].hLC)
         {
+            _InterlockedIncrement(&ctxLeechRpc.ClientList[i].cActiveRequests);
             ctxLeechRpc.ClientList[i].qwLastTickCount64 = MkGetTickCount64();
             hLC = ctxLeechRpc.ClientList[i].hLC;
             if (pSlotIdx)
@@ -143,7 +166,7 @@ static HANDLE LeechRPC_LcHandle_LookupEx(_In_ ULONG dwRpcClientID, _Out_opt_ PUL
     return hLC;
 }
 
-static BOOLEAN LeechRPC_LcHandle_New(_In_ ULONG dwRpcClientID, _In_ HANDLE hLC, _Out_opt_ PULONG pSlotIdx)
+static BOOLEAN LeechRPC_LcHandle_New(_In_ ULONG dwRpcClientID, _In_ HANDLE hLC, _Out_opt_ PULONG pSlotIdx, _In_ BOOLEAN fAddRef)
 {
     if (pSlotIdx)
     {
@@ -155,6 +178,7 @@ static BOOLEAN LeechRPC_LcHandle_New(_In_ ULONG dwRpcClientID, _In_ HANDLE hLC, 
     }
 
     HANDLE hOldToClose = NULL;
+    BOOLEAN fOldDrained = TRUE;
     ULONG targetIdx = LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS;
     ULONG64 nowTick = MkGetTickCount64();
 
@@ -165,7 +189,6 @@ static BOOLEAN LeechRPC_LcHandle_New(_In_ ULONG dwRpcClientID, _In_ HANDLE hLC, 
     {
         if (ctxLeechRpc.ClientList[i].dwRpcClientID == dwRpcClientID)
         {
-            hOldToClose = ctxLeechRpc.ClientList[i].hLC;
             targetIdx = i;
             break;
         }
@@ -196,18 +219,59 @@ static BOOLEAN LeechRPC_LcHandle_New(_In_ ULONG dwRpcClientID, _In_ HANDLE hLC, 
                 targetIdx = i;
             }
         }
-        if (targetIdx < LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS)
-        {
-            hOldToClose = ctxLeechRpc.ClientList[targetIdx].hLC;
-        }
     }
 
     if (targetIdx < LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS)
     {
-        ctxLeechRpc.ClientList[targetIdx].hLC = hLC;
+        // 先原子清空旧句柄，令无锁直通快路径立即失效；保留 dwRpcClientID 占位防止排空期间被其他线程抢占
+        hOldToClose = (HANDLE)_InterlockedExchangePointer((PVOID volatile *)&ctxLeechRpc.ClientList[targetIdx].hLC, NULL);
+        if (hOldToClose || ctxLeechRpc.ClientList[targetIdx].cActiveRequests > 0)
+        {
+            LeechRPC_WaitSlotDrainLocked(targetIdx);
+            if (ctxLeechRpc.ClientList[targetIdx].cActiveRequests > 0)
+            {
+                fOldDrained = FALSE;
+                DBG("[-] LeechRPC_LcHandle_New: Slot %u still has %ld active requests after drain timeout", targetIdx,
+                    ctxLeechRpc.ClientList[targetIdx].cActiveRequests);
+            }
+        }
+
+        if (!fOldDrained)
+        {
+            ExReleaseFastMutex(&ctxLeechRpc.LockClientList);
+            return FALSE;
+        }
+
+        // 若排空等待期间有并发同 ClientID 写入，同样收回并排空旧句柄
+        HANDLE hRaceOld = (HANDLE)_InterlockedExchangePointer((PVOID volatile *)&ctxLeechRpc.ClientList[targetIdx].hLC, NULL);
+        if (hRaceOld && hRaceOld != hLC)
+        {
+            LeechRPC_WaitSlotDrainLocked(targetIdx);
+            if (ctxLeechRpc.ClientList[targetIdx].cActiveRequests > 0)
+            {
+                ExReleaseFastMutex(&ctxLeechRpc.LockClientList);
+                if (hOldToClose && hOldToClose != hLC)
+                {
+                    LcClose(hOldToClose);
+                }
+                return FALSE;
+            }
+            if (!hOldToClose)
+            {
+                hOldToClose = hRaceOld;
+            }
+            else if (hRaceOld != hOldToClose)
+            {
+                ExReleaseFastMutex(&ctxLeechRpc.LockClientList);
+                LcClose(hRaceOld);
+                ExAcquireFastMutex(&ctxLeechRpc.LockClientList);
+            }
+        }
+
+        ctxLeechRpc.ClientList[targetIdx].cActiveRequests = fAddRef ? 1 : 0;
         ctxLeechRpc.ClientList[targetIdx].dwRpcClientID = dwRpcClientID;
-        ctxLeechRpc.ClientList[targetIdx].cActiveRequests = 0;
         ctxLeechRpc.ClientList[targetIdx].qwLastTickCount64 = nowTick;
+        _InterlockedExchangePointer((PVOID volatile *)&ctxLeechRpc.ClientList[targetIdx].hLC, hLC);
         if (pSlotIdx)
         {
             *pSlotIdx = targetIdx;
@@ -236,37 +300,34 @@ VOID LeechRPC_LcHandle_Close(_In_ ULONG dwRpcClientID, _In_ BOOLEAN fReasonTimeo
         DBG("LeechRPC_LcHandle_Close [RpcClientId=0x%08X (%u)]: Handle closed due to inactivity TIMEOUT", dwRpcClientID, dwRpcClientID);
     }
     HANDLE hLC = NULL;
+    BOOLEAN fDrained = TRUE;
 
     ExAcquireFastMutex(&ctxLeechRpc.LockClientList);
     for (ULONG i = 0; i < LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS; i++)
     {
         if (ctxLeechRpc.ClientList[i].dwRpcClientID == dwRpcClientID)
         {
-            // 先清空槽位身份与 hLC，使所有传输层 Cached_hLC 快路径立即失效
-            hLC = ctxLeechRpc.ClientList[i].hLC;
-            ctxLeechRpc.ClientList[i].hLC = NULL;
-            ctxLeechRpc.ClientList[i].dwRpcClientID = 0;
-            ctxLeechRpc.ClientList[i].qwLastTickCount64 = 0;
-
-            // 防御性超时等待未决请求完成（最多等待 200ms），绝不陷入无休止死循环
-            ULONG waitAttempts = 0;
-            while (ctxLeechRpc.ClientList[i].cActiveRequests > 0 && waitAttempts < 40)
+            // 先原子清空 hLC 使传输层 Cached_hLC 快路径立即失效，排空期间保留 dwRpcClientID 占位防槽位被并发复写
+            hLC = (HANDLE)_InterlockedExchangePointer((PVOID volatile *)&ctxLeechRpc.ClientList[i].hLC, NULL);
+            LeechRPC_WaitSlotDrainLocked(i);
+            if (ctxLeechRpc.ClientList[i].cActiveRequests > 0)
             {
-                ExReleaseFastMutex(&ctxLeechRpc.LockClientList);
-                LARGE_INTEGER Delay;
-                Delay.QuadPart = -10 * 1000 * 5; // 5ms
-                if (ctxLeechRpc.UserVar)
-                    ctxLeechRpc.UserVar->Func.KeDelayExecutionThread(KernelMode, FALSE, &Delay);
-                waitAttempts++;
-                ExAcquireFastMutex(&ctxLeechRpc.LockClientList);
+                fDrained = FALSE;
+                DBG("[-] LeechRPC_LcHandle_Close: Slot %u still has %ld active requests after drain timeout", i,
+                    ctxLeechRpc.ClientList[i].cActiveRequests);
             }
-            ctxLeechRpc.ClientList[i].cActiveRequests = 0;
+            else
+            {
+                ctxLeechRpc.ClientList[i].dwRpcClientID = 0;
+                ctxLeechRpc.ClientList[i].qwLastTickCount64 = 0;
+                ctxLeechRpc.ClientList[i].cActiveRequests = 0;
+            }
             break;
         }
     }
     ExReleaseFastMutex(&ctxLeechRpc.LockClientList);
 
-    if (hLC)
+    if (hLC && fDrained)
     {
         LcClose(hLC);
     }
@@ -292,8 +353,29 @@ static VOID LeechRPC_LcHandle_CloseAll(VOID)
 static VOID LeechRPC_CompressCleanup(VOID)
 {
     g_CompressCtx.fValid = FALSE;
+    _ReadWriteBarrier();
     for (ULONG i = 0; i < LEECHRPC_COMPRESS_MAXTHREADS; i++)
     {
+        ULONG waitAttempts = 0;
+        while (g_CompressCtx.Slots[i].BusyLock != 0 && waitAttempts < 40)
+        {
+            LARGE_INTEGER Delay;
+            Delay.QuadPart = -10 * 1000 * 5; // 5ms
+            if (g_pRpcUserVar && g_pRpcUserVar->Func.KeDelayExecutionThread)
+            {
+                g_pRpcUserVar->Func.KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+            }
+            else
+            {
+                _mm_pause();
+            }
+            waitAttempts++;
+        }
+        if (g_CompressCtx.Slots[i].BusyLock != 0)
+        {
+            DBG("[-] LeechRPC_CompressCleanup: Slot %u BusyLock still held after wait, skip free to avoid UAF", i);
+            continue;
+        }
         if (g_CompressCtx.Slots[i].pbWorkspace)
         {
             ExFreePoolWithTag(g_CompressCtx.Slots[i].pbWorkspace, LC_POOL_TAG);
@@ -382,23 +464,44 @@ static VOID LeechRPC_CompressMsg(_Inout_ PLEECHRPC_MSG_BIN pMsg, _In_ BOOLEAN fC
     {
         return;
     }
+    if (!g_CompressCtx.fValid)
+    {
+        _InterlockedExchange(&pSlot->BusyLock, 0);
+        return;
+    }
 
     if (pSlot->pbCompBuffer && pSlot->pbWorkspace)
     {
         BOOLEAN fSkipFullCompress = FALSE;
-        // 中大包 (>= 16KB) 高熵快速采样：跳过包头偏移探测 4KB 数据页，若不可压缩 (<15% 压缩率) 立即跳过整包压缩，避免高熵散射页浪费双端 CPU
+        // 中大包 (>= 16KB) 高熵快速采样：跳过 ReadScatter 元数据区从真实页数据区起采 4KB，若不可压缩 (<15% 压缩率) 立即跳过整包压缩
         if (pMsg->cb >= 0x4000)
         {
             ULONG sampleLen = 0x1000;
-            ULONG sampleOff = (pMsg->cb >= 0x8000) ? 0x2000 : 0x1000;
-            ULONG cbSampleComp = 0;
-            NTSTATUS ntSample = g_CompressCtx.pfnRtlCompressBuffer(
-                COMPRESSION_FORMAT_XPRESS | COMPRESSION_ENGINE_STANDARD,
-                pMsg->pb + sampleOff, sampleLen,
-                pSlot->pbCompBuffer, sampleLen, 4096, &cbSampleComp, pSlot->pbWorkspace);
-            if (ntSample != 0x00000117L && (!NT_SUCCESS(ntSample) || cbSampleComp >= (sampleLen - (sampleLen * 15 / 100))))
+            ULONG dataStart = 0;
+            if (pMsg->tpMsg == LEECHRPC_MSGTYPE_READSCATTER_RSP)
             {
-                fSkipFullCompress = TRUE;
+                ULONG64 cMEMs = pMsg->qwData[0];
+                if (cMEMs > 0 && cMEMs <= 0x2000)
+                {
+                    ULONG metaBytes = (ULONG)(cMEMs * sizeof(MEM_SCATTER));
+                    if (metaBytes < pMsg->cb)
+                    {
+                        dataStart = metaBytes;
+                    }
+                }
+            }
+            ULONG sampleOff = (dataStart > 0) ? dataStart : ((pMsg->cb >= 0x8000) ? 0x2000 : 0x1000);
+            if (sampleOff + sampleLen <= pMsg->cb)
+            {
+                ULONG cbSampleComp = 0;
+                NTSTATUS ntSample = g_CompressCtx.pfnRtlCompressBuffer(
+                    COMPRESSION_FORMAT_XPRESS | COMPRESSION_ENGINE_STANDARD,
+                    pMsg->pb + sampleOff, sampleLen,
+                    pSlot->pbCompBuffer, sampleLen, 4096, &cbSampleComp, pSlot->pbWorkspace);
+                if (ntSample != 0x00000117L && (!NT_SUCCESS(ntSample) || cbSampleComp >= (sampleLen - (sampleLen * 15 / 100))))
+                {
+                    fSkipFullCompress = TRUE;
+                }
             }
         }
 
@@ -431,7 +534,7 @@ static BOOLEAN LeechRPC_DecompressMsg(_In_ PLEECHRPC_MSG_BIN pMsgIn, _Out_ PLEEC
         return FALSE;
     }
 
-    if (!g_CompressCtx.fValid || (pMsgIn->cbDecompress > 0x04000000))
+    if (!g_CompressCtx.fValid || (pMsgIn->cbDecompress > 0x01000000))
     {
         return FALSE;
     }
@@ -610,7 +713,7 @@ static NTSTATUS MkRpc_HandleOpen(_In_ PLEECHRPC_MSG_OPEN pReqOpen, _Out_ PUCHAR 
     HANDLE hLC = LcCreateEx(ctxLeechRpc.UserVar, &pReqOpen->cfg, &pLcErrorInfo);
     ULONG slotIdx = LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS;
 
-    if (hLC && !LeechRPC_LcHandle_New(pReqOpen->dwRpcClientID, hLC, &slotIdx))
+    if (hLC && !LeechRPC_LcHandle_New(pReqOpen->dwRpcClientID, hLC, &slotIdx, TRUE))
     {
         DBG("MkRpc_HandleOpen: Failed to register hLC into client list (max clients reached)");
         LcClose(hLC);
@@ -629,9 +732,13 @@ static NTSTATUS MkRpc_HandleOpen(_In_ PLEECHRPC_MSG_OPEN pReqOpen, _Out_ PUCHAR 
     PLEECHRPC_MSG_OPEN pRspOpen = (PLEECHRPC_MSG_OPEN)ExAllocatePoolWithTag(NonPagedPoolNx, cbRsp, LC_POOL_TAG);
     if (!pRspOpen)
     {
+        if (slotIdx < LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS)
+        {
+            _InterlockedDecrement(&ctxLeechRpc.ClientList[slotIdx].cActiveRequests);
+        }
         if (pLcErrorInfo)
         {
-            ExFreePool(pLcErrorInfo);
+            ExFreePoolWithTag(pLcErrorInfo, LC_POOL_TAG);
         }
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -667,11 +774,15 @@ static NTSTATUS MkRpc_HandleOpen(_In_ PLEECHRPC_MSG_OPEN pReqOpen, _Out_ PUCHAR 
         pRspOpen->flags = LEECHRPC_FLAG_FNEXIST_ReadScatterMEM | LEECHRPC_FLAG_FNEXIST_WriteScatterMEM | LEECHRPC_FLAG_FNEXIST_Close |
                           LEECHRPC_FLAG_FNEXIST_Command | LEECHRPC_FLAG_FNEXIST_GetOption | LEECHRPC_FLAG_FNEXIST_SetOption;
     }
+    if (slotIdx < LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS)
+    {
+        _InterlockedDecrement(&ctxLeechRpc.ClientList[slotIdx].cActiveRequests);
+    }
 
     if (pLcErrorInfo)
     {
         RtlCopyMemory(&pRspOpen->errorinfo, pLcErrorInfo, pLcErrorInfo->cbStruct);
-        ExFreePool(pLcErrorInfo);
+        ExFreePoolWithTag(pLcErrorInfo, LC_POOL_TAG);
     }
     else
     {
@@ -794,15 +905,16 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
                                         _Inout_updates_bytes_opt_(cbDirectOutMax) PUCHAR pbDirectOut, _In_ ULONG cbDirectOutMax,
                                         _In_ BOOLEAN fCompressDisable)
 {
-    UNREFERENCED_PARAMETER(fCompressDisable);
-    ULONG cMEMs = (ULONG)pReqBin->qwData[0];
-    ULONG cbMax = (ULONG)pReqBin->qwData[1];
+    ULONG64 qwMEMs = pReqBin->qwData[0];
+    ULONG64 qwMax = pReqBin->qwData[1];
 
-    if (pReqBin->cb != cMEMs * sizeof(MEM_SCATTER) || cMEMs == 0 || cMEMs > 0x2000 || cbMax > (cMEMs << 12))
+    if (qwMEMs == 0 || qwMEMs > 0x2000 || qwMax > (qwMEMs << 12) || pReqBin->cb != (ULONG)(qwMEMs * sizeof(MEM_SCATTER)))
     {
-        DBG("[-] MkRpc: HandleReadScatter invalid param (cb=%lu, cMEMs=%lu, cbMax=%lu)", pReqBin->cb, cMEMs, cbMax);
+        DBG("[-] MkRpc: HandleReadScatter invalid param (cb=%lu, cMEMs=%llu, cbMax=%llu)", pReqBin->cb, qwMEMs, qwMax);
         return STATUS_INVALID_PARAMETER;
     }
+    ULONG cMEMs = (ULONG)qwMEMs;
+    ULONG cbMax = (ULONG)qwMax;
 
     if (pReqBin->cbDecompress != 0)
     {
@@ -848,21 +960,16 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
 
         // ★★★ 极速单散列项物理直读快路径 (Direct System PTE Cache) ★★★
         ULONG64 tRead0 = MK_PERF_RDTSC();
-        LARGE_INTEGER pa;
-        pa.QuadPart = pReqMEM->qwA;
-        PUCHAR pbTargetDst = pRspBin->pb + sizeof(MEM_SCATTER);
-        ULONG cbRead = LcPte_ReadPhysicalContiguous(pa, pbTargetDst, pReqMEM->cb);
-        if (cbRead == pReqMEM->cb)
+        if (pReqMEM->cb > 0 && !MEM_SCATTER_ADDR_ISINVALID(pReqMEM))
         {
-            pMEM_Dst->f = TRUE;
-        }
-        else
-        {
-            // 若直读失败，安全退避至标准 LcReadScatter 兜底
-            pMEM_Dst->pb = pbTargetDst;
-            PMEM_SCATTER single_pMEM = pMEM_Dst;
-            LcReadScatter(hLC, 1, &single_pMEM);
-            pMEM_Dst->pb = pReqMEM->pb;
+            LARGE_INTEGER pa;
+            pa.QuadPart = pReqMEM->qwA;
+            PUCHAR pbTargetDst = pRspBin->pb + sizeof(MEM_SCATTER);
+            ULONG cbRead = LcPte_ReadPhysicalContiguous(pa, pbTargetDst, pReqMEM->cb);
+            if (cbRead == pReqMEM->cb)
+            {
+                pMEM_Dst->f = TRUE;
+            }
         }
         ULONG64 tRead1 = MK_PERF_RDTSC();
 
@@ -880,22 +987,6 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
         pRspBin->cbDecompress = 0;
         pRspBin->cb = cbRspPayload;
         pRspBin->cbMsg = cbRspTotal;
-
-        PLC_CONTEXT ctxLC = (PLC_CONTEXT)hLC;
-        BOOLEAN fDisableComp = fCompressDisable || (ctxLC && ctxLC->Config.fRemoteDisableCompress);
-        if (!fDisableComp && pRspBin->cb >= 0x4000)
-        {
-            ULONG64 tComp0 = MK_PERF_RDTSC();
-            LeechRPC_CompressMsg(pRspBin, FALSE);
-#if ENABLE_TRANSPORT_PERF_TELEMETRY
-            if (pTransCtx)
-            {
-                pTransCtx->Perf.SliceCompTsc += (MK_PERF_RDTSC() - tComp0);
-            }
-#else
-            UNREFERENCED_PARAMETER(tComp0);
-#endif
-        }
 
 #if ENABLE_TRANSPORT_PERF_TELEMETRY
         if (pTransCtx)
@@ -921,9 +1012,14 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
     }
 
     RtlZeroMemory(pRspBin, sizeof(LEECHRPC_MSG_BIN));
-    PMEM_SCATTER stack_ppMEMs[128];
+    PMEM_SCATTER stack_ppMEMs[32];
     PMEM_SCATTER *ppMEMs = stack_ppMEMs;
-    if (cMEMs > 128)
+    BOOLEAN fFreePpMems = FALSE;
+    if (pTransCtx && cMEMs <= 256)
+    {
+        ppMEMs = pTransCtx->CachedScatterPtrs;
+    }
+    else if (cMEMs > 32)
     {
         ppMEMs = (PMEM_SCATTER *)ExAllocatePoolWithTag(NonPagedPoolNx, cMEMs * sizeof(PMEM_SCATTER), LC_POOL_TAG);
         if (!ppMEMs)
@@ -934,6 +1030,7 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
+        fFreePpMems = TRUE;
     }
 
     // 1: 直接将请求体中的描述符复制到应答缓冲区头部
@@ -948,23 +1045,22 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
 
     for (ULONG i = 0; i < cMEMs; i++)
     {
+        if (pMEM_Dst[i].cb > PAGE_SIZE || pMEM_Dst[i].cb > (cbMax - cbDataOffset))
+        {
+            if (fFreePpMems)
+            {
+                ExFreePoolWithTag(ppMEMs, LC_POOL_TAG);
+            }
+            if (!fDirectOut)
+            {
+                ExFreePoolWithTag(pRspBin, LC_POOL_TAG);
+            }
+            return STATUS_INVALID_PARAMETER;
+        }
         pMEM_Dst[i].pb = pbDataDst + cbDataOffset;
         pMEM_Dst[i].f = FALSE; // 防御性清零：杜绝客户端请求包中残留脏 f 导致跳过读取
         ppMEMs[i] = &pMEM_Dst[i];
         cbDataOffset += pMEM_Dst[i].cb;
-    }
-
-    if (cbDataOffset > cbMax)
-    {
-        if (ppMEMs != stack_ppMEMs)
-        {
-            ExFreePoolWithTag(ppMEMs, LC_POOL_TAG);
-        }
-        if (!fDirectOut)
-        {
-            ExFreePoolWithTag(pRspBin, LC_POOL_TAG);
-        }
-        return STATUS_INVALID_PARAMETER;
     }
 
     // 3: 执行底层物理内存分散读取（数据直接灌入 pRspBin，常态下 100% 零拷贝）
@@ -972,45 +1068,29 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
     LcReadScatter(hLC, cMEMs, ppMEMs);
     ULONG64 tRead1 = MK_PERF_RDTSC();
 
-    // 4: 统计成功读取的数据总字节数，并检查是否存在罕见读取失败页
+    // 4: 单趟完成统计、罕见空洞就地紧凑对齐（杜绝 Offset Shift）与客户端原始 pb 指针还原（杜绝 KASLR Leak）
     ULONG cbReadTotal = 0;
     ULONG cFailPages = 0;
     BOOLEAN hasHoles = FALSE;
+    PUCHAR pWritePtr = pbDataDst;
+    PMEM_SCATTER pMEM_Req = (PMEM_SCATTER)pReqBin->pb;
     for (ULONG i = 0; i < cMEMs; i++)
     {
         if (pMEM_Dst[i].f)
         {
-            cbReadTotal += pMEM_Dst[i].cb;
+            ULONG cbItem = pMEM_Dst[i].cb;
+            if (hasHoles && pWritePtr != pMEM_Dst[i].pb)
+            {
+                RtlMoveMemory(pWritePtr, pMEM_Dst[i].pb, cbItem);
+            }
+            pWritePtr += cbItem;
+            cbReadTotal += cbItem;
         }
         else
         {
             hasHoles = TRUE;
             cFailPages++;
         }
-    }
-
-    // 5: 若存在罕见失败页，执行就地紧凑对齐 (In-Place Compaction)，杜绝客户端 Offset Shift
-    if (hasHoles && cbReadTotal > 0)
-    {
-        PUCHAR pWritePtr = pbDataDst;
-        for (ULONG i = 0; i < cMEMs; i++)
-        {
-            if (pMEM_Dst[i].f)
-            {
-                if (pWritePtr != pMEM_Dst[i].pb)
-                {
-                    RtlMoveMemory(pWritePtr, pMEM_Dst[i].pb, pMEM_Dst[i].cb);
-                }
-                pWritePtr += pMEM_Dst[i].cb;
-            }
-        }
-    }
-
-    // 6: 关键安全与协议对齐：将 pMEM_Dst[i].pb 还原为客户端请求体传入的原始 pb 指针！
-    // 彻底杜绝内核虚拟地址泄露 (KASLR Leak)，并防止破坏客户端解包时可能引用的自身用户态地址指针
-    PMEM_SCATTER pMEM_Req = (PMEM_SCATTER)pReqBin->pb;
-    for (ULONG i = 0; i < cMEMs; i++)
-    {
         pMEM_Dst[i].pb = pMEM_Req[i].pb;
     }
 
@@ -1028,12 +1108,12 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
     pRspBin->cb = cbRspPayload;
     pRspBin->cbMsg = cbRspTotal;
 
-    if (ppMEMs != stack_ppMEMs)
+    if (fFreePpMems)
     {
         ExFreePoolWithTag(ppMEMs, LC_POOL_TAG);
     }
 
-    // ★★★ 对齐 R3 服务端：针对 >= 0x1000 (4KB) 的响应启用无锁 XPRESS 压缩 ★★★
+    // ★★★ 对齐 R3 服务端：针对 >= 0x4000 (16KB) 的响应启用无锁 XPRESS 压缩 ★★★
     PLC_CONTEXT ctxLC = (PLC_CONTEXT)hLC;
     BOOLEAN fDisableComp = fCompressDisable || (ctxLC && ctxLC->Config.fRemoteDisableCompress);
     if (!fDisableComp && pRspBin->cb >= 0x4000)
@@ -1070,19 +1150,21 @@ static NTSTATUS MkRpc_HandleReadScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTrans
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS MkRpc_HandleWriteScatter(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN pReqBin, _Out_ PUCHAR *ppbOut, _Out_ PULONG pcbOut,
+static NTSTATUS MkRpc_HandleWriteScatter(_Inout_opt_ PMK_TRANSPORT_CONTEXT pTransCtx, _In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN pReqBin,
+                                         _Out_ PUCHAR *ppbOut, _Out_ PULONG pcbOut,
                                          _Inout_updates_bytes_opt_(cbDirectOutMax) PUCHAR pbDirectOut, _In_ ULONG cbDirectOutMax,
                                          _In_ BOOLEAN fCompressDisable)
 {
     UNREFERENCED_PARAMETER(fCompressDisable);
-    ULONG cMEMs = (ULONG)pReqBin->qwData[0];
-    ULONG cbMax = (ULONG)pReqBin->qwData[1];
+    ULONG64 qwMEMs = pReqBin->qwData[0];
+    ULONG64 qwMax = pReqBin->qwData[1];
 
-    if (cMEMs == 0 || cMEMs > 0x2000 || cbMax > (cMEMs << 12) || pReqBin->cb < cMEMs * sizeof(MEM_SCATTER))
+    if (qwMEMs == 0 || qwMEMs > 0x2000 || qwMax > (qwMEMs << 12) || pReqBin->cb < (ULONG)(qwMEMs * sizeof(MEM_SCATTER)))
     {
-        DBG("[-] MkRpc: HandleWriteScatter invalid param (cMEMs=%lu, cbMax=%lu, cb=%lu)", cMEMs, cbMax, pReqBin->cb);
+        DBG("[-] MkRpc: HandleWriteScatter invalid param (cMEMs=%llu, cbMax=%llu, cb=%lu)", qwMEMs, qwMax, pReqBin->cb);
         return STATUS_INVALID_PARAMETER;
     }
+    ULONG cMEMs = (ULONG)qwMEMs;
 
     if (pReqBin->cbDecompress != 0)
     {
@@ -1090,15 +1172,21 @@ static NTSTATUS MkRpc_HandleWriteScatter(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN
         return STATUS_NOT_SUPPORTED;
     }
 
-    PMEM_SCATTER stack_ppMEMs[128];
+    PMEM_SCATTER stack_ppMEMs[32];
     PMEM_SCATTER *ppMEMs = stack_ppMEMs;
-    if (cMEMs > 128)
+    BOOLEAN fFreePpMems = FALSE;
+    if (pTransCtx && cMEMs <= 256)
+    {
+        ppMEMs = pTransCtx->CachedScatterPtrs;
+    }
+    else if (cMEMs > 32)
     {
         ppMEMs = (PMEM_SCATTER *)ExAllocatePoolWithTag(NonPagedPoolNx, cMEMs * sizeof(PMEM_SCATTER), LC_POOL_TAG);
         if (!ppMEMs)
         {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
+        fFreePpMems = TRUE;
     }
 
     PMEM_SCATTER pMEMs = (PMEM_SCATTER)pReqBin->pb;
@@ -1109,11 +1197,11 @@ static NTSTATUS MkRpc_HandleWriteScatter(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN
     for (ULONG i = 0; i < cMEMs; i++)
     {
         PMEM_SCATTER pMEM = &pMEMs[i];
-        if (pMEM->cb > 0x1000 || (cbDataOffset + pMEM->cb > cbDataAvail))
+        if (pMEM->cb > PAGE_SIZE || pMEM->cb > (cbDataAvail - cbDataOffset))
         {
             DBG("[-] MkRpc: HandleWriteScatter entry %lu out of bounds (cb=%lu, offset=%lu, avail=%lu)", i, pMEM->cb, cbDataOffset,
                 cbDataAvail);
-            if (ppMEMs != stack_ppMEMs)
+            if (fFreePpMems)
             {
                 ExFreePoolWithTag(ppMEMs, LC_POOL_TAG);
             }
@@ -1121,6 +1209,7 @@ static NTSTATUS MkRpc_HandleWriteScatter(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN
         }
 
         pMEM->pb = pbData + cbDataOffset;
+        pMEM->f = FALSE; // 防御性清零：杜绝客户端请求包残留脏 f 导致静默跳过写入并谎报成功
         ppMEMs[i] = pMEM;
         cbDataOffset += pMEM->cb;
     }
@@ -1144,7 +1233,7 @@ static NTSTATUS MkRpc_HandleWriteScatter(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN
 
     if (!pRspBin)
     {
-        if (ppMEMs != stack_ppMEMs)
+        if (fFreePpMems)
         {
             ExFreePoolWithTag(ppMEMs, LC_POOL_TAG);
         }
@@ -1169,7 +1258,7 @@ static NTSTATUS MkRpc_HandleWriteScatter(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN
         pfRsp[i] = ppMEMs[i]->f ? TRUE : FALSE;
     }
 
-    if (ppMEMs != stack_ppMEMs)
+    if (fFreePpMems)
     {
         ExFreePoolWithTag(ppMEMs, LC_POOL_TAG);
     }
@@ -1180,6 +1269,7 @@ static NTSTATUS MkRpc_HandleWriteScatter(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN
 }
 
 static NTSTATUS MkRpc_HandleCommand(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN pReqBin, _Out_ PUCHAR *ppbOut, _Out_ PULONG pcbOut,
+                                    _Inout_updates_bytes_opt_(cbDirectOutMax) PUCHAR pbDirectOut, _In_ ULONG cbDirectOutMax,
                                     _In_ BOOLEAN fCompressDisable)
 {
     UNREFERENCED_PARAMETER(fCompressDisable);
@@ -1190,8 +1280,25 @@ static NTSTATUS MkRpc_HandleCommand(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN pReq
     BOOLEAN fResult = LcCommand(hLC, fCommand, pReqBin->cb, pReqBin->pb, &pbDataOut, &cbDataOut);
     DBG("MkRpc_HandleCommand [ClientId=%u]: Cmd=0x%llX, result=%d, cbOut=%u", pReqBin->dwRpcClientID, fCommand, fResult, cbDataOut);
 
+    if (cbDataOut > 0x04000000)
+    {
+        if (pbDataOut)
+        {
+            ExFreePoolWithTag(pbDataOut, LC_POOL_TAG);
+        }
+        return STATUS_INVALID_PARAMETER;
+    }
+
     ULONG cbAlloc = sizeof(LEECHRPC_MSG_BIN) + cbDataOut;
-    PLEECHRPC_MSG_BIN pRspBin = (PLEECHRPC_MSG_BIN)ExAllocatePoolWithTag(NonPagedPoolNx, cbAlloc, LC_POOL_TAG);
+    PLEECHRPC_MSG_BIN pRspBin = NULL;
+    if (pbDirectOut && cbAlloc <= cbDirectOutMax)
+    {
+        pRspBin = (PLEECHRPC_MSG_BIN)pbDirectOut;
+    }
+    else
+    {
+        pRspBin = (PLEECHRPC_MSG_BIN)ExAllocatePoolWithTag(NonPagedPoolNx, cbAlloc, LC_POOL_TAG);
+    }
     if (!pRspBin)
     {
         if (pbDataOut)
@@ -1201,7 +1308,7 @@ static NTSTATUS MkRpc_HandleCommand(_In_ HANDLE hLC, _In_ PLEECHRPC_MSG_BIN pReq
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlZeroMemory(pRspBin, cbAlloc);
+    RtlZeroMemory(pRspBin, sizeof(LEECHRPC_MSG_BIN));
     pRspBin->dwMagic = LEECHRPC_MSGMAGIC;
     pRspBin->tpMsg = LEECHRPC_MSGTYPE_COMMAND_RSP;
     pRspBin->fMsgResult = fResult ? 1 : 0;
@@ -1349,18 +1456,44 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
     }
 
     HANDLE hLC = NULL;
+    ULONG activeSlotIdx = LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS;
 
-    // ★★★ 传输层通用 hLC 句柄直通缓存 (TCP/UDP/USB 通用)：零锁槽位与签名双重强校验 + 无锁刷新活跃时间戳 ★★★
+    // ★★★ 传输层通用 hLC 句柄直通缓存 (TCP/UDP/USB 通用)：原子递增引用计数 + 二次核验，根除并发 Close/淘汰 UAF ★★★
     if (pTransCtx && pTransCtx->Cached_dwRpcClientID == pHdr->dwRpcClientID && pTransCtx->Cached_hLC &&
-        pTransCtx->Cached_SlotIndex < LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS &&
-        ctxLeechRpc.ClientList[pTransCtx->Cached_SlotIndex].dwRpcClientID == pHdr->dwRpcClientID &&
-        ctxLeechRpc.ClientList[pTransCtx->Cached_SlotIndex].hLC == pTransCtx->Cached_hLC)
+        pTransCtx->Cached_SlotIndex < LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS)
     {
-        PLC_CONTEXT pCheckCtx = (PLC_CONTEXT)pTransCtx->Cached_hLC;
-        if ((ULONG_PTR)pCheckCtx >= 0xFFFF800000000000ULL && pCheckCtx->version == LC_CONTEXT_VERSION)
+        ULONG cachedSlotIdx = pTransCtx->Cached_SlotIndex;
+        HANDLE cachedHlc = pTransCtx->Cached_hLC;
+        ULONG reqId = pHdr->dwRpcClientID;
+        if (ctxLeechRpc.ClientList[cachedSlotIdx].dwRpcClientID == reqId &&
+            ctxLeechRpc.ClientList[cachedSlotIdx].hLC == cachedHlc)
         {
-            hLC = pTransCtx->Cached_hLC;
-            ctxLeechRpc.ClientList[pTransCtx->Cached_SlotIndex].qwLastTickCount64 = MkGetTickCount64();
+            _InterlockedIncrement(&ctxLeechRpc.ClientList[cachedSlotIdx].cActiveRequests);
+            if (ctxLeechRpc.ClientList[cachedSlotIdx].hLC == cachedHlc &&
+                ctxLeechRpc.ClientList[cachedSlotIdx].dwRpcClientID == reqId)
+            {
+                PLC_CONTEXT pCheckCtx = (PLC_CONTEXT)cachedHlc;
+                if ((ULONG_PTR)pCheckCtx >= 0xFFFF800000000000ULL && pCheckCtx->version == LC_CONTEXT_VERSION)
+                {
+                    hLC = cachedHlc;
+                    activeSlotIdx = cachedSlotIdx;
+                    ctxLeechRpc.ClientList[cachedSlotIdx].qwLastTickCount64 = MkGetTickCount64();
+                }
+                else
+                {
+                    _InterlockedDecrement(&ctxLeechRpc.ClientList[cachedSlotIdx].cActiveRequests);
+                    pTransCtx->Cached_hLC = NULL;
+                    pTransCtx->Cached_dwRpcClientID = 0;
+                    pTransCtx->Cached_SlotIndex = LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS;
+                }
+            }
+            else
+            {
+                _InterlockedDecrement(&ctxLeechRpc.ClientList[cachedSlotIdx].cActiveRequests);
+                pTransCtx->Cached_hLC = NULL;
+                pTransCtx->Cached_dwRpcClientID = 0;
+                pTransCtx->Cached_SlotIndex = LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS;
+            }
         }
         else
         {
@@ -1374,6 +1507,10 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
     {
         ULONG slotIdx = LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS;
         hLC = LeechRPC_LcHandle_LookupEx(pHdr->dwRpcClientID, &slotIdx);
+        if (hLC)
+        {
+            activeSlotIdx = slotIdx;
+        }
         if (pTransCtx)
         {
             pTransCtx->Cached_dwRpcClientID = hLC ? pHdr->dwRpcClientID : 0;
@@ -1387,13 +1524,15 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
         // 断线重连无感自愈：若请求已通过会话密钥解密且携带合法 ClientId，自动懒加载重建 hLC 上下文
         LC_CONFIG autoCfg = {0};
         autoCfg.dwVersion = LC_CONFIG_VERSION;
+        autoCfg.fRemoteDisableCompress = TRUE;
         ULONG slotIdx = LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS;
         HANDLE hNewLC = LcCreateEx(ctxLeechRpc.UserVar, &autoCfg, NULL);
         if (hNewLC)
         {
-            if (LeechRPC_LcHandle_New(pHdr->dwRpcClientID, hNewLC, &slotIdx))
+            if (LeechRPC_LcHandle_New(pHdr->dwRpcClientID, hNewLC, &slotIdx, TRUE))
             {
                 hLC = hNewLC;
+                activeSlotIdx = slotIdx;
                 if (pTransCtx)
                 {
                     pTransCtx->Cached_dwRpcClientID = pHdr->dwRpcClientID;
@@ -1430,6 +1569,11 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
         }
 
         pReqBin = (PLEECHRPC_MSG_BIN)pbIn;
+        if (pReqBin->cb > cbIn - sizeof(LEECHRPC_MSG_BIN))
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto handle_error_rsp;
+        }
         if (pReqBin->cbDecompress != 0)
         {
             if (!LeechRPC_DecompressMsg(pReqBin, &pReqBin))
@@ -1455,11 +1599,11 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
         break;
 
     case LEECHRPC_MSGTYPE_WRITESCATTER_REQ:
-        Status = MkRpc_HandleWriteScatter(hLC, pReqBin, ppbOut, pcbOut, pbDirectOut, cbDirectOutMax, fNoCompress);
+        Status = MkRpc_HandleWriteScatter(pTransCtx, hLC, pReqBin, ppbOut, pcbOut, pbDirectOut, cbDirectOutMax, fNoCompress);
         break;
 
     case LEECHRPC_MSGTYPE_COMMAND_REQ:
-        Status = MkRpc_HandleCommand(hLC, pReqBin, ppbOut, pcbOut, fNoCompress);
+        Status = MkRpc_HandleCommand(hLC, pReqBin, ppbOut, pcbOut, pbDirectOut, cbDirectOutMax, fNoCompress);
         break;
 
     case LEECHRPC_MSGTYPE_GETOPTION_REQ:
@@ -1481,6 +1625,11 @@ NTSTATUS MkRpc_DispatchCommandEx(_In_opt_ PMK_TRANSPORT_CONTEXT pTransportContex
     }
 
 handle_error_rsp:
+    if (activeSlotIdx < LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS)
+    {
+        _InterlockedDecrement(&ctxLeechRpc.ClientList[activeSlotIdx].cActiveRequests);
+        activeSlotIdx = LEECHAGENT_CLIENTKEEPALIVE_MAX_CLIENTS;
+    }
     if (fFreeReqBin && pReqBin)
     {
         ExFreePoolWithTag(pReqBin, LC_POOL_TAG);
@@ -1490,6 +1639,12 @@ handle_error_rsp:
     // 若处理失败或未能生成应答包，构造标准的负向确认包 (fMsgResult = FALSE)，防止客户端阻塞超时 5 秒
     if ((!NT_SUCCESS(Status) || !*ppbOut || *pcbOut == 0) && pHdr->tpMsg != LEECHRPC_MSGTYPE_CLOSE_REQ)
     {
+        if (*ppbOut && *ppbOut != pbDirectOut)
+        {
+            ExFreePoolWithTag(*ppbOut, LC_POOL_TAG);
+            *ppbOut = NULL;
+            *pcbOut = 0;
+        }
         ULONG cbMinRsp = sizeof(LEECHRPC_MSG_HDR);
         PLEECHRPC_MSG_HDR pErrRsp = NULL;
         if (pbDirectOut && cbDirectOutMax >= cbMinRsp)

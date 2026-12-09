@@ -13,9 +13,10 @@ typedef struct _MK_SERVER_START_PARAMS *PMK_SERVER_START_PARAMS;
 #define USB_SERVER_DEFAULT_EP_OUT 0x02
 #define USB_SERVER_MAX_MSG_SIZE (64 * 1024 * 1024)
 #define USB_SERVER_SLOT_SIZE 0x110000 // 1MB + 64KB 双缓冲单槽大小，100% DirectOut 容纳 256 页 (1MB) 满载散列读及描述符头
-#define USB_SERVER_PIPELINE_FLUSH_BYTES (256 * 1024) // 流式早发冲刷门槛：后续仍有帧时满 256KB 即异步切槽发包，使内存采集与 USB 传输重叠
-#define USB_SERVER_FAST_BUF_SIZE (2 * USB_SERVER_SLOT_SIZE)
 #define USB_SERVER_HEADER_SIZE 12
+#define USB_SERVER_SLOT_USABLE_SIZE (USB_SERVER_SLOT_SIZE - USB_SERVER_HEADER_SIZE) // 强制预留 12B ZLP-Avoidance 尾标空间
+#define USB_SERVER_PIPELINE_FLUSH_BYTES (256 * 1024) // 流式早发冲刷门槛：后续仍有大帧时满 256KB 即异步切槽发包
+#define USB_SERVER_FAST_BUF_SIZE (2 * USB_SERVER_SLOT_SIZE)
 #define USBHUB3_STRICT_MODE 1
 
 typedef struct _MK_USB_SERVER
@@ -23,7 +24,7 @@ typedef struct _MK_USB_SERVER
     volatile BOOLEAN fRunning;
     HANDLE hDevice;
     PFILE_OBJECT pFileObj;
-    WORK_QUEUE_ITEM WorkerItem;
+    PVOID pWorkerThread; // 专用系统线程对象引用（ObReferenceObjectByHandle），停机严格等待退出
     KEVENT WorkerExitEvent;
     KEVENT StopEvent;
     UCHAR PipeIn;
@@ -35,15 +36,15 @@ typedef struct _MK_USB_SERVER
     PUCHAR pFastRecvBuf;
     PUCHAR pFastSendBuf;
 
-    // ★★★ 全双工重叠 I/O 常驻 MDL 与双缓冲收发槽位（0 动态池分配、0 动态 MDL、0 BigPool 暴露）★★★
-    PUCHAR pRecvBufSlot[2];
-    PMDL pRecvPagesMdlSlot[2];
-    PMDL pRecvMdlSlot[2];
+    // ★★★ 全双工重叠 I/O 常驻 MDL 与 2 接收 / 4 发送槽位（每槽独立 MDL <4KB，0 BigPool 暴露）★★★
+    PUCHAR pRecvBufSlot[USBHUB_RECV_SLOT_COUNT];
+    PMDL pRecvPagesMdlSlot[USBHUB_RECV_SLOT_COUNT];
+    PMDL pRecvMdlSlot[USBHUB_RECV_SLOT_COUNT];
     PUCHAR pRecvStitchBuf;
     PMDL pRecvStitchPagesMdl;
-    PMDL pSendPagesMdlSlot[2];
-    PUCHAR pSendBufSlot[2];
-    PMDL pSendMdlSlot[2];
+    PMDL pSendPagesMdlSlot[USBHUB_SEND_SLOT_COUNT];
+    PUCHAR pSendBufSlot[USBHUB_SEND_SLOT_COUNT];
+    PMDL pSendMdlSlot[USBHUB_SEND_SLOT_COUNT];
 
     // ★★★ 统一传输层句柄直通缓存：消灭每秒数万次 ExAcquireFastMutex 锁争用 ★★★
     union
