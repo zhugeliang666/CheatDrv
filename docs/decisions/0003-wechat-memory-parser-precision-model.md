@@ -33,4 +33,9 @@
   - **MSVC CRT 文件写入避坑**：严禁在 `fopen_s` 中使用 `"w, ccs=UTF-8"` 配合 `fprintf` 写入 UTF-8 `std::string`！MSVC CRT 规定 `ccs=UTF-8` 模式流必须使用宽字符 `fwprintf / wchar_t`，若混用字节流 `fprintf` 将直接触发 Invalid Parameter Handler 抛出 `STATUS_INVALID_CRUNTIME_PARAMETER (0xC0000417)` 导致程序瞬间闪退退出。标准规范做法是使用 `"wb"` 模式打开，手动写入 3 字节 UTF-8 BOM（`\xEF\xBB\xBF`），再直接通过普通 `fprintf` 输出 UTF-8 文本流。
   - **FTS 索引 @stranger 顺序与哈希 UID 截取避坑**：微信联系人 FTS 内存连续卡片布局为 `[UID/Hash]@stranger[真实好友姓名/备注][大写拼音缩写][全拼][AvatarUrl]`。解析逻辑必须优先判定 `@stranger` 并以其为分界向前截取 UID、向后截取昵称。向前提取 UID 时，因微信新版联系人可能采用 32~56 位的长十六进制哈希账号，且多个条目连续存放，切不可使用单一长限制（如固定 `<=64` 且一旦溢出直接放弃），而应取距离 `@stranger` 最近的有效哈希片段或 `wxid_` 序列；向后提取昵称时需以连续大写拼音字母（`[A-Z]{2,}`）或 `http` 为自然截断点，彻底剥离拼音首字母缩写与 URL 碎片。
   - 读取进程虚拟内存前必须开启 `SeDebugPrivilege`，并过滤 `PAGE_GUARD` 页，确保稳定性。
+  - **微信 4.2.1.52 偏移与跨版本 AOB 兼容规范 (2026-12-09 实测核验)**：
+    - `Weixin.dll` 4.2.1.52 中 `AccountService` 全局指针 RVA 由 `4.2.1.11` 的 `0xBCFBCE8` 变更为 **`0xC2654F8`**；`SelfInfo*` (`+0x68`) 及内部 `std::string` 布局（`+0x48 wxid / +0x68 alias / +0x88 nick / +0xA8 phone`）保持不变。
+    - 当 `Weixin.dll` 版本未命中静态偏移表时，通过 `.text` 节唯一特征码 `90 48 89 45 F8 48 89 C1 48 89 F2 E8 ?? ?? ?? ?? 90 48 8B 4D F8 48 89 0D [disp32_1] E8 ?? ?? ?? ?? 48 8B 0D [disp32_2]`（双处引用同一全局地址强校验）自动解算 `AccountService` 指针。
+    - 兜底进程内存扫描 `FindSelfPhoneInProcessMemory` 严禁跳过 `> 32MB` 的大堆区，统一采用 2MB 分块 + `0x80` 重叠流式读取与全可写页掩码校验。
+    - **中文路径 UTF-8 编码避坑**：微信进程内存中提取的 `contact.db` 路径为 UTF-8 编码，严禁直接传入 `CreateFileA`（含中文目录在中文 Windows 下会按 GBK 解析触发 `ERROR_PATH_NOT_FOUND (3)`），必须优先 `MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS)` 转宽字符调用 `CreateFileW`，失败再回退 `CreateFileA`。
 
