@@ -120,7 +120,7 @@ outputs = {
     "VtHypervisor": ROOT / "bin" / "vt" / "VtHypervisor.sys",
     "VtResidentPayload": ROOT / "bin" / "vt" / "VtResidentPayload.sys",
     "VtBootstrapDriver": ROOT / "bin" / "vt" / "VtBootstrapDriver.sys",
-    "Machenike": ROOT / "bin" / "i225v.sys",
+    "Machenike": ROOT / "bin" / "vt-hypervisor-driver.sys",
     "loader": ROOT / "bin" / "loader.exe",
 }
 for name, path in outputs.items():

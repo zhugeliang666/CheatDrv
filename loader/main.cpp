@@ -1602,18 +1602,22 @@ int wmain(int argc, wchar_t *argv[])
 
     if (drvPath[0] == 0)
     {
-        swprintf_s(drvPath, L"%si225v.sys", exeDir);
-        if (GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
+        const wchar_t* candidates[] = {
+            L"vt-hypervisor-driver.sys",
+            L"vt-hypervisor-driver_llvm.sys",
+            L"i225v.sys",
+            L"mswsk.sys",
+            L"mswsk_llvm.sys",
+        };
+        swprintf_s(drvPath, L"%s%s", exeDir, candidates[0]);
+        for (const wchar_t* name : candidates)
         {
-            swprintf_s(drvPath, L"%smswsk.sys", exeDir);
-            if (GetFileAttributesW(drvPath) == INVALID_FILE_ATTRIBUTES)
+            wchar_t candidatePath[MAX_PATH] = {};
+            swprintf_s(candidatePath, L"%s%s", exeDir, name);
+            if (GetFileAttributesW(candidatePath) != INVALID_FILE_ATTRIBUTES)
             {
-                wchar_t llvmPath[MAX_PATH] = {};
-                swprintf_s(llvmPath, L"%smswsk_llvm.sys", exeDir);
-                if (GetFileAttributesW(llvmPath) != INVALID_FILE_ATTRIBUTES)
-                {
-                    wcscpy_s(drvPath, llvmPath);
-                }
+                wcscpy_s(drvPath, candidatePath);
+                break;
             }
         }
     }
@@ -1810,13 +1814,13 @@ int wmain(int argc, wchar_t *argv[])
         {
             LOG_ERR("Driver file not found: %ls (GLE=%lu)", drvPath, GetLastError());
 #if ENABLE_TRANSPORT_MODES
-            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | i225v.sys] [-h host.sys] "
+            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | vt-hypervisor-driver.sys] [-h host.sys] "
                    "[--tcp [port] | --udp [port] | --usb] [-t token] [--force] [--reload] [--unload] "
                    "[--unload-all] [--test-key] [--test-topmost] [--non-interactive] "
                    "[--api-url <url>] [--login-url <url>] [--report-url <url>] [--test-report [url]] [--test-wx [alias] "
                    "[chatroom]]\n");
 #else
-            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | i225v.sys] [-h host.sys] [-t token] "
+            printf("\nUsage: loader.exe [VtBootstrapDriver.sys | vt-hypervisor-driver.sys] [-h host.sys] [-t token] "
                    "[--force] [--reload] [--unload] [--unload-all] [--test-key] [--test-topmost] "
                    "[--non-interactive] [--api-url <url>] [--login-url <url>] [--report-url <url>] "
                    "[--test-report [url]] [--test-wx [alias] [chatroom]]\n");

@@ -203,7 +203,7 @@ copy /y "$(TargetPath)" "$(ProjectDir)..\..\bin\mapDriver.sys" &gt;nul</Command>
     <Import Project="..\..\packages\YY.NuGet.Import.Helper.1.0.0.4\build\native\YY.NuGet.Import.Helper.targets" Condition="Exists('..\..\packages\YY.NuGet.Import.Helper.1.0.0.4\build\native\YY.NuGet.Import.Helper.targets')" />
   </ImportGroup>
   <Target Name="PackEmbeddedVtImages" BeforeTargets="ClCompile" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <Exec Command="python &quot;$(ProjectDir)..\..\vt\pack_embedded_vt.py&quot; --test &quot;$(ProjectDir)..\..\bin\vt\VtHypervisor.sys&quot; --payload &quot;$(ProjectDir)..\..\bin\vt\VtResidentPayload.sys&quot; --machenike &quot;$(ProjectDir)..\..\bin\i225v.sys&quot;" />
+    <Exec Command="python &quot;$(ProjectDir)..\..\vt\pack_embedded_vt.py&quot; --test &quot;$(ProjectDir)..\..\bin\vt\VtHypervisor.sys&quot; --payload &quot;$(ProjectDir)..\..\bin\vt\VtResidentPayload.sys&quot; --machenike &quot;$(ProjectDir)..\..\bin\vt-hypervisor-driver.sys&quot;" />
   </Target>
   <Target Name="RemoveLegacyBootstrapAliases" AfterTargets="Build" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <Delete Files="$(ProjectDir)..\..\bin\VtBootstrapDriver.sys;$(ProjectDir)..\..\bin\mapDriver.sys" />

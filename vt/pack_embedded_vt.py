@@ -416,7 +416,7 @@ if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     default_test = os.path.join(base_dir, "bin", "vt", "VtHypervisor.sys")
     default_payload = os.path.join(base_dir, "bin", "vt", "VtResidentPayload.sys")
-    default_machenike = os.path.join(base_dir, "bin", "i225v.sys")
+    default_machenike = os.path.join(base_dir, "bin", "vt-hypervisor-driver.sys")
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--test", default=default_test)
