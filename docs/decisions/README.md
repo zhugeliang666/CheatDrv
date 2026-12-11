@@ -5,6 +5,22 @@
 
 ---
 
+## 主题分卷导航 (By Domain)
+
+> 按当前排障或开发任务领域快速定位相关 ADR 编号，再于下方总表或对应文件查阅正文：
+
+| 主题域 | 核心覆盖范围 | 关键 ADR 编号索引 |
+| :--- | :--- | :--- |
+| **1. 内核内存、PTE 引擎与免杀架构** | Zero IAT、纯静态类、游离 MDL 页、Per-CPU PTE 窗口与 TLB 一致性、明文剥离 | `ADR-0001`, `ADR-0004`, `ADR-0006`, `ADR-0030`, `ADR-0034`, `ADR-0051`, `ADR-0199` |
+| **2. 跨环/跨机传输层 (TCP/UDP/USB/ETH)** | WSK/WinSock2 流水线、Flat-Combining 组提交、UDP 分片重组、USB PDO 穿透、RawEth `i225v` | `ADR-0005`, `ADR-0007`, `ADR-0009`~`0014`, `ADR-0020`~`0024`, `ADR-0026`, `ADR-0028`, `ADR-0052`, `ADR-0154`, `ADR-0155`, `ADR-0184`, `ADR-0185`, `ADR-0191`, `ADR-0192`, `ADR-0197` |
+| **3. 鉴权、加密、租约与加载生命周期** | `CreateFile` 内存锚点、KDF 会话密钥、盲签租约、`BootConfig` 扩展、宿主自粉碎 | `ADR-0016`~`0019`, `ADR-0025`, `ADR-0027`, `ADR-0029`, `ADR-0031`, `ADR-0044`, `ADR-0045`, `ADR-0048`, `ADR-0186`, `ADR-0194`, `ADR-0196` |
+| **4. OLLVM 混淆、VMP 3.6 加壳与栈安全** | `ReleaseLLVM`、`lld-link`、禁用 `optnone` / `--bcf` 防 `0x7F`、VMP 分级与 `.ksec` 节 | `ADR-0035`, `ADR-0037`~`0039`, `ADR-0059`, `ADR-0193`, `ADR-0195` |
+| **5. 反作弊对抗与只读安全监控** | 四重完整性门禁、DR0-DR7 指纹、WFP 自愈、NET/USB/API/ETW 只读巡检、USB VID/PID 伪造 | `ADR-0032`, `ADR-0033`, `ADR-0036`, `ADR-0043`, `ADR-0046`, `ADR-0054`, `ADR-0057`, `ADR-0058`, `ADR-0060`, `ADR-0156`, `ADR-0182`, `ADR-0198` |
+| **6. VT-x / AMD-SVM 虚拟化与 R3 Shellcode** | 三合一内嵌打包、NPT/EPT 双视图、SVM 常驻迁移、R3 `SpoofCall` 堆栈伪造与 `DebugShellcode` | `ADR-0002`, `ADR-0015`, `ADR-0041`, `ADR-0042`, `ADR-0047`, `ADR-0049`, `ADR-0050`, `ADR-0051`(VT), `ADR-0055`, `ADR-0056`, `ADR-0061`, `ADR-0062`, `ADR-0146`~`0181` |
+| **7. 异常遥测、崩溃根治与外设输入** | 端到端加密上报、指纹去重、WSK 卸载排空防 `0xD1`、`MouClass` 鼠标注入 | `ADR-0040`, `ADR-0053`, `ADR-0157`, `ADR-0188` |
+
+---
+
 ## 一、 架构决策速查总表
 
 | ADR 编号 | 决策标题 | 核心领域 | 状态 | 核心技术要点 | 关键避坑与负向知识 |
@@ -503,7 +519,7 @@ esult_of 缺失导致的级联语法错误，同时保持 C++14 测试和既有�
 | :--- | :--- | :--- | :--- | :--- |
 | ADR-0185 | 以太网组装竞态与 USB FIFO 失步恢复闭环 | 传输层并发 / USB 重同步 | 已采纳，待真机验证 | 锁内二次门禁、DirectMiniport 绑定顺序、三级过滤器降级、20ms Drain Read 与合法帧锚点恢复 |
 | ADR-0186 | 驱动鉴权失败源点异常上报 | 安全校验 / 异常遥测 | 已采纳，待驱动运行验证 | ValidateToken 失败分支源点上报、上层拒绝状态透传、Token 不匹配去重 |
-| [ADR-0188](0188-mouclass-mouse-ioctl-and-topmost-foreground.md) | `MouClass` 驱动级鼠标注入 IOCTL 与窗口置顶同步激活前台契约 | 驱动级鼠标 / 窗口置顶前台 / `OK12:DRV` | 已采纳，编译与 ABI 对齐通过 | `IOCTL_MK_SEND_MOUSE (0x912)`、`MouClass` 全量/RDP 广播、置顶默认设前台、`drv_key.py` 消除 `LLMHF_INJECTED` |
+| `ADR-0188`（`0188-mouclass-mouse-ioctl-and-topmost-foreground.md`，位于 `maplestory` 分支） | `MouClass` 驱动级鼠标注入 IOCTL 与窗口置顶同步激活前台契约 | 驱动级鼠标 / 窗口置顶前台 / `OK12:DRV` | 已采纳，编译与 ABI 对齐通过 | `IOCTL_MK_SEND_MOUSE (0x912)`、`MouClass` 全量/RDP 广播、置顶默认设前台、`drv_key.py` 消除 `LLMHF_INJECTED` |
 | [ADR-0191](0191-rpc-xpress-threshold-and-raweth-pipelining.md) | RPC XPRESS 压缩阈值提升、早期采样门禁与全协议并发流水线分层 | RPC 压缩门禁 / RawEth-TCP-USB 流水线 | 已采纳 | `< 16KB` 跳过 XPRESS 压缩、4KB 样本 15% 增益门禁；RawEth/TCP `<= 2` 页直入 16/64 槽流水线，TCP 仅 `cQueued > 0` 提前交棒、多页保留 `bSameBatch`；废除 `sendqueue` 与 `WaitForSingleObject(2)` 15.6ms 陷阱 |
 | [ADR-0192](0192-usb-bounded-duplex-pipeline-and-streaming-flush.md) | USB 有界全双工流水线、小包直通跳过 XPRESS 与驱动端流式早发冲刷 | USB 全双工流控 / 256KB 流式切槽 | 已采纳 | 客户端引入 `2` 波次 / `1.875MB` 在飞信用免疫双槽死锁，解除半双工停等；USB `<= 2` 页旁路 `CombineNng` 直通 64 槽并消除 32KB XPRESS 压缩；驱动满 `256KB` 且后续有帧时异步早发切槽 |
 | [ADR-0193](0193-vmp36-auto-pack-and-kernel-safety-hardening.md) | VMP 3.6.0 全链路自动加壳签名流水线与内核栈/IRQL/SEH 安全加固 | VMP 加壳自动化 / 内核安全 | 已采纳 | `ENABLE_VMP_PROTECTION=1` 自动 `VMProtect_Con.exe` + `CSignTool.exe`；`.vmp0` 非分页节替代 `PAGE`；剥离 4 个 Monitor 嵌套消减 24KB 栈溢出；`DrvSecurity`/`PayloadDecryptor` 单出口与 SEH 外提；0 警告收口 |
