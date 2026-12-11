@@ -42,10 +42,10 @@ obsolete_names = (
 for obsolete in obsolete_names:
     require(not (VT / obsolete).exists(), f"obsolete directory removed: {obsolete}")
 
-solution = text(ROOT / "Machenike.sln")
+solution = text(ROOT / "vt-hypervisor-driver.sln")
 for directory, project in expected.items():
     require(f'"{directory}", "vt\\{directory}\\{project}"' in solution,
-            f"Machenike.sln references {directory}")
+            f"vt-hypervisor-driver.sln references {directory}")
 
 standalone = text(VT / "VtHypervisor" / "VtHypervisor.sln")
 require('= "VtHypervisor", "VtHypervisor.vcxproj"' in standalone,

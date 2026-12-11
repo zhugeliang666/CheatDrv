@@ -192,7 +192,7 @@ copy /y "$(TargetPath)" "$(ProjectDir)..\..\bin\mapDriver.sys" &gt;nul</Command>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>
-    <ProjectReference Include="..\..\Machenike.vcxproj">
+    <ProjectReference Include="..\..\vt-hypervisor-driver.vcxproj">
       <Project>{A967E968-3161-4DB0-B02D-1D3785BB0D16}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
